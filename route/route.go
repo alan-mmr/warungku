@@ -12,6 +12,8 @@ func SetupRoutes(
 	app *fiber.App,
 	cfg *config.Config,
 	authService service.AuthService,
+	businessService service.BusinessService,
+	employeeService service.EmployeeService,
 	categoryService service.CategoryService,
 	productService service.ProductService,
 	stockService service.StockService,
@@ -41,12 +43,21 @@ func SetupRoutes(
 	// Protected Endpoints
 	protected := api.Group("", middleware.RequireAuth(cfg.JWTSecret))
 	protected.Get("/auth/me", authService.GetMe)
+	protected.Put("/auth/password", authService.ChangePassword)
 
 	// Admin Platform Endpoints (Role Guard: admin only)
 	_ = protected.Group("/admin", middleware.RequireRole("admin"))
 
 	// Owner Only Endpoints (Role Guard: owner only)
 	owner := protected.Group("/owner", middleware.RequireRole("owner"))
+	if businessService != nil {
+		owner.Put("/business", businessService.UpdateProfile)
+	}
+	if employeeService != nil {
+		owner.Get("/employees", employeeService.FindAll)
+		owner.Post("/employees", employeeService.Create)
+		owner.Patch("/employees/:id/status", employeeService.ToggleStatus)
+	}
 	if categoryService != nil {
 		owner.Post("/categories", categoryService.Create)
 		owner.Put("/categories/:id", categoryService.Update)
@@ -80,6 +91,9 @@ func SetupRoutes(
 
 	// Business Scoped Endpoints (Role Guard: owner & cashier)
 	pos := protected.Group("/pos", middleware.RequireRole("owner", "cashier"))
+	if businessService != nil {
+		pos.Get("/business", businessService.GetProfile)
+	}
 	if categoryService != nil {
 		pos.Get("/categories", categoryService.FindAll)
 		pos.Get("/categories/:id", categoryService.FindByID)

@@ -30,6 +30,7 @@ func main() {
 
 	// 3. Initialize Repositories
 	userRepo := repository.NewUserRepository(dbPool)
+	businessRepo := repository.NewBusinessRepository(dbPool)
 	categoryRepo := repository.NewCategoryRepository(dbPool)
 	productRepo := repository.NewProductRepository(dbPool)
 	stockRepo := repository.NewStockRepository(dbPool)
@@ -41,6 +42,8 @@ func main() {
 
 	// 4. Initialize Services
 	authService := service.NewAuthService(userRepo, cfg.JWTSecret, cfg.JWTAccessExpMinutes)
+	businessService := service.NewBusinessService(businessRepo)
+	employeeService := service.NewEmployeeService(userRepo)
 	categoryService := service.NewCategoryService(categoryRepo)
 	productService := service.NewProductService(productRepo)
 	stockService := service.NewStockService(stockRepo)
@@ -64,6 +67,8 @@ func main() {
 		app,
 		cfg,
 		authService,
+		businessService,
+		employeeService,
 		categoryService,
 		productService,
 		stockService,
