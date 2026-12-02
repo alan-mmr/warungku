@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"warungku/app/model"
@@ -17,6 +18,7 @@ type AuthService interface {
 	RegisterOwner(c *fiber.Ctx) error
 	Login(c *fiber.Ctx) error
 	GetMe(c *fiber.Ctx) error
+	ChangePassword(c *fiber.Ctx) error
 }
 
 type authService struct {
@@ -139,4 +141,56 @@ func (s *authService) GetMe(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(user))
+}
+
+// ValidatePasswordChange validates old and new password inputs before hashing.
+func ValidatePasswordChange(req model.ChangePasswordRequest) error {
+	if req.OldPassword == "" || req.NewPassword == "" {
+		return fmt.Errorf("%w: password lama dan password baru wajib diisi", helper.ErrBadRequest)
+	}
+	if len(req.NewPassword) < 6 {
+		return fmt.Errorf("%w: password baru minimal 6 karakter", helper.ErrBadRequest)
+	}
+	if req.OldPassword == req.NewPassword {
+		return fmt.Errorf("%w: password baru tidak boleh sama dengan password lama", helper.ErrBadRequest)
+	}
+	return nil
+}
+
+func (s *authService) ChangePassword(c *fiber.Ctx) error {
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.ChangePasswordRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	if err := ValidatePasswordChange(req); err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	user, err := s.userRepo.FindByID(c.Context(), userID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.OldPassword)); err != nil {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return helper.TranslateError(c, helper.ErrInternalServer)
+	}
+
+	if err := s.userRepo.UpdatePassword(c.Context(), userID, string(hashedPassword)); err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(fiber.Map{
+		"message": "password berhasil diperbarui",
+	}))
 }
