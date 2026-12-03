@@ -17,6 +17,9 @@ type UserRepository interface {
 	FindByEmail(ctx context.Context, email string) (*model.User, error)
 	FindByID(ctx context.Context, id string) (*model.User, error)
 	UpdatePassword(ctx context.Context, id, passwordHash string) error
+	CreateEmployee(ctx context.Context, u *model.User) error
+	FindEmployeesByBusiness(ctx context.Context, businessID string) ([]model.User, error)
+	UpdateEmployeeStatus(ctx context.Context, businessID, id string, isActive bool) error
 }
 
 type userRepository struct {
@@ -115,6 +118,57 @@ func (r *userRepository) FindByID(ctx context.Context, id string) (*model.User, 
 func (r *userRepository) UpdatePassword(ctx context.Context, id, passwordHash string) error {
 	query := `UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`
 	tag, err := r.pool.Exec(ctx, query, passwordHash, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return helper.ErrNotFound
+	}
+	return nil
+}
+
+func (r *userRepository) CreateEmployee(ctx context.Context, u *model.User) error {
+	query := `
+		INSERT INTO users (business_id, name, email, password_hash, role, is_active, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'cashier', true, NOW(), NOW())
+		RETURNING id, role, is_active, created_at, updated_at
+	`
+	return r.pool.QueryRow(ctx, query, u.BusinessID, u.Name, u.Email, u.PasswordHash).
+		Scan(&u.ID, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+}
+
+func (r *userRepository) FindEmployeesByBusiness(ctx context.Context, businessID string) ([]model.User, error) {
+	query := `
+		SELECT id, business_id, name, email, role, is_active, created_at, updated_at
+		FROM users
+		WHERE business_id = $1 AND role = 'cashier'
+		ORDER BY created_at DESC
+	`
+	rows, err := r.pool.Query(ctx, query, businessID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var employees []model.User
+	for rows.Next() {
+		var u model.User
+		if err := rows.Scan(&u.ID, &u.BusinessID, &u.Name, &u.Email, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		employees = append(employees, u)
+	}
+
+	return employees, nil
+}
+
+func (r *userRepository) UpdateEmployeeStatus(ctx context.Context, businessID, id string, isActive bool) error {
+	query := `
+		UPDATE users
+		SET is_active = $1, updated_at = NOW()
+		WHERE business_id = $2 AND id = $3 AND role = 'cashier'
+	`
+	tag, err := r.pool.Exec(ctx, query, isActive, businessID, id)
 	if err != nil {
 		return err
 	}
