@@ -1,7 +1,7 @@
 package service
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 
 	"warungku/app/model"
@@ -17,6 +17,7 @@ type CustomerService interface {
 	FindAll(c *fiber.Ctx) error
 	FindByID(c *fiber.Ctx) error
 	Update(c *fiber.Ctx) error
+	GetSummary(c *fiber.Ctx) error
 }
 
 type customerService struct {
@@ -25,6 +26,17 @@ type customerService struct {
 
 func NewCustomerService(customerRepo repository.CustomerRepository) CustomerService {
 	return &customerService{customerRepo: customerRepo}
+}
+
+func normalizeOptionalString(val *string) *string {
+	if val == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*val)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }
 
 func (s *customerService) Create(c *fiber.Ctx) error {
@@ -40,14 +52,14 @@ func (s *customerService) Create(c *fiber.Ctx) error {
 
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		return helper.TranslateError(c, errors.New("nama pelanggan wajib diisi"))
+		return helper.TranslateError(c, fmt.Errorf("%w: nama pelanggan wajib diisi", helper.ErrBadRequest))
 	}
 
 	customer := model.Customer{
 		BusinessID: businessID,
 		Name:       req.Name,
-		Phone:      req.Phone,
-		Note:       req.Note,
+		Phone:      normalizeOptionalString(req.Phone),
+		Note:       normalizeOptionalString(req.Note),
 	}
 
 	if err := s.customerRepo.Create(c.Context(), &customer); err != nil {
@@ -63,7 +75,8 @@ func (s *customerService) FindAll(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	customers, err := s.customerRepo.FindAll(c.Context(), businessID)
+	search := strings.TrimSpace(c.Query("search"))
+	customers, err := s.customerRepo.FindAll(c.Context(), businessID, search)
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
@@ -81,7 +94,11 @@ func (s *customerService) FindByID(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	id := c.Params("id")
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	customer, err := s.customerRepo.FindByID(c.Context(), businessID, id)
 	if err != nil {
 		return helper.TranslateError(c, err)
@@ -96,7 +113,11 @@ func (s *customerService) Update(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	id := c.Params("id")
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	var req model.UpdateCustomerRequest
 	if err := c.BodyParser(&req); err != nil {
 		return helper.TranslateError(c, helper.ErrBadRequest)
@@ -104,15 +125,15 @@ func (s *customerService) Update(c *fiber.Ctx) error {
 
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		return helper.TranslateError(c, errors.New("nama pelanggan wajib diisi"))
+		return helper.TranslateError(c, fmt.Errorf("%w: nama pelanggan wajib diisi", helper.ErrBadRequest))
 	}
 
 	customer := model.Customer{
 		ID:         id,
 		BusinessID: businessID,
 		Name:       req.Name,
-		Phone:      req.Phone,
-		Note:       req.Note,
+		Phone:      normalizeOptionalString(req.Phone),
+		Note:       normalizeOptionalString(req.Note),
 	}
 
 	if err := s.customerRepo.Update(c.Context(), &customer); err != nil {
@@ -120,4 +141,30 @@ func (s *customerService) Update(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(customer))
+}
+
+func (s *customerService) GetSummary(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	summary, err := s.customerRepo.GetSummary(c.Context(), businessID, id)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if summary.RecentTransactions == nil {
+		summary.RecentTransactions = []model.Transaction{}
+	}
+	if summary.ActiveDebts == nil {
+		summary.ActiveDebts = []model.Debt{}
+	}
+
+	return c.JSON(helper.SuccessResponse(summary))
 }
