@@ -87,6 +87,10 @@ func SetupRoutes(
 	if reportService != nil {
 		owner.Get("/reports/monthly", reportService.MonthlyReport)
 		owner.Get("/reports/top-products", reportService.TopProducts)
+		owner.Get("/reports/financial", reportService.DynamicFinancialReport)
+		owner.Get("/reports/export/csv", reportService.ExportCSV)
+		owner.Get("/reports/export/debts-csv", reportService.ExportDebtsCSV)
+		owner.Get("/reports/export/expenses-csv", reportService.ExportExpensesCSV)
 	}
 
 	// Business Scoped Endpoints (Role Guard: owner & cashier)
@@ -110,18 +114,25 @@ func SetupRoutes(
 		pos.Post("/customers", customerService.Create)
 		pos.Get("/customers/:id", customerService.FindByID)
 		pos.Put("/customers/:id", customerService.Update)
+		pos.Get("/customers/:id/summary", customerService.GetSummary)
 	}
 	if txService != nil {
 		pos.Post("/transactions", txService.Create)
 		pos.Get("/transactions", txService.FindAll)
 		pos.Get("/transactions/:id", txService.FindByID)
+		pos.Get("/transactions/:id/receipt", txService.GetReceipt)
+		pos.Get("/transactions/:id/payments", txService.GetPayments)
 	}
 	if debtService != nil {
 		pos.Get("/debts", debtService.FindAll)
+		pos.Get("/debts/summary", debtService.GetSummary)
+		pos.Get("/debts/overdue", debtService.FindOverdue)
 		pos.Get("/debts/:id", debtService.FindByID)
+		pos.Patch("/debts/:id/due-date", debtService.UpdateDueDate)
 		pos.Post("/debts/:id/payments", debtService.Pay)
 	}
 	if reportService != nil {
 		pos.Get("/reports/daily", reportService.DailyReport)
+		pos.Get("/reports/cashier-summary", reportService.CashierSummary)
 	}
 }
