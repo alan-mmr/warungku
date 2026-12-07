@@ -21,17 +21,22 @@ import (
 	"warungku/route"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type fakeTransactionRepo struct {
 	transactions map[string]*model.Transaction
 	debts        []model.Debt
+	shifts       map[string]*model.CashierShift
 	counter      int
+	shiftCounter int
 }
 
 func newFakeTransactionRepo() *fakeTransactionRepo {
 	return &fakeTransactionRepo{
 		transactions: make(map[string]*model.Transaction),
+		shifts:       make(map[string]*model.CashierShift),
 	}
 }
 
@@ -96,6 +101,56 @@ func (f *fakeTransactionRepo) CreateTransactionAtomic(_ context.Context, t *mode
 	copied := *t
 	f.transactions[t.ID] = &copied
 	return nil
+}
+
+func (f *fakeTransactionRepo) PreviewTransaction(_ context.Context, t *model.Transaction) (*model.TransactionPreviewResponse, error) {
+	items := make([]model.TransactionItem, 0, len(t.Items))
+	var subtotal float64
+	for _, it := range t.Items {
+		itemSubtotal := 50000 * it.Qty
+		subtotal += itemSubtotal
+		items = append(items, model.TransactionItem{
+			ProductID:   it.ProductID,
+			VariantID:   it.VariantID,
+			ProductName: "Produk Test",
+			Qty:         it.Qty,
+			Price:       50000,
+			CostPrice:   35000,
+			Subtotal:    itemSubtotal,
+		})
+	}
+	discount := t.Discount
+	if t.DiscountPercent > 0 {
+		discount = subtotal * (t.DiscountPercent / 100.0)
+	}
+	total := subtotal - discount
+	if total < 0 {
+		total = 0
+	}
+	var changeAmount, remainingDebt float64
+	status := "debt"
+	if t.PaidAmount >= total {
+		status = "paid"
+		changeAmount = t.PaidAmount - total
+	} else if t.PaidAmount > 0 {
+		status = "partial"
+		remainingDebt = total - t.PaidAmount
+	} else {
+		remainingDebt = total
+	}
+	return &model.TransactionPreviewResponse{
+		Items:           items,
+		Subtotal:        subtotal,
+		Discount:        discount,
+		DiscountPercent: t.DiscountPercent,
+		Total:           total,
+		PaidAmount:      t.PaidAmount,
+		ChangeAmount:    changeAmount,
+		RemainingDebt:   remainingDebt,
+		PaymentMethod:   t.PaymentMethod,
+		EstimatedStatus: status,
+		Payments:        t.Payments,
+	}, nil
 }
 
 func (f *fakeTransactionRepo) FindAll(_ context.Context, businessID string, filter model.TransactionFilter) (*model.TransactionListResult, error) {
@@ -200,6 +255,79 @@ func (f *fakeTransactionRepo) VoidTransaction(_ context.Context, businessID, id 
 	return nil
 }
 
+func (f *fakeTransactionRepo) OpenShift(_ context.Context, businessID, cashierID string, openingCash float64, note string) (*model.CashierShift, error) {
+	for _, s := range f.shifts {
+		if s.BusinessID == businessID && s.CashierID == cashierID && s.Status == "open" {
+			return nil, fmt.Errorf("%w: kasir masih memiliki shift aktif", helper.ErrConflict)
+		}
+	}
+	f.shiftCounter++
+	shift := &model.CashierShift{
+		ID:           fmt.Sprintf("shift-%03d", f.shiftCounter),
+		BusinessID:   businessID,
+		CashierID:    cashierID,
+		CashierName:  "Kasir Uji",
+		OpeningCash:  openingCash,
+		ExpectedCash: openingCash,
+		Status:       "open",
+		Note:         note,
+		OpenedAt:     time.Date(2026, 4, 20, 8, 0, 0, 0, time.UTC),
+	}
+	f.shifts[shift.ID] = shift
+	copied := *shift
+	return &copied, nil
+}
+
+func (f *fakeTransactionRepo) GetCurrentShift(_ context.Context, businessID, cashierID string) (*model.CashierShift, error) {
+	for _, s := range f.shifts {
+		if s.BusinessID == businessID && s.CashierID == cashierID && s.Status == "open" {
+			copied := *s
+			copied.CashSalesIn = 50000
+			copied.ExpectedCash = copied.OpeningCash + copied.CashSalesIn
+			return &copied, nil
+		}
+	}
+	return nil, helper.ErrNotFound
+}
+
+func (f *fakeTransactionRepo) CloseShift(_ context.Context, businessID, cashierID string, actualCash float64, note string) (*model.CashierShift, error) {
+	for _, s := range f.shifts {
+		if s.BusinessID == businessID && s.CashierID == cashierID && s.Status == "open" {
+			now := time.Date(2026, 4, 20, 17, 0, 0, 0, time.UTC)
+			s.CashSalesIn = 50000
+			s.ExpectedCash = s.OpeningCash + s.CashSalesIn
+			diff := actualCash - s.ExpectedCash
+			s.ActualCash = &actualCash
+			s.CashDifference = &diff
+			s.Status = "closed"
+			s.ClosedAt = &now
+			if note != "" {
+				s.Note = note
+			}
+			copied := *s
+			return &copied, nil
+		}
+	}
+	return nil, helper.ErrNotFound
+}
+
+func (f *fakeTransactionRepo) FindShifts(_ context.Context, businessID string, filter model.ShiftFilter) ([]model.CashierShift, error) {
+	var list []model.CashierShift
+	for _, s := range f.shifts {
+		if s.BusinessID != businessID {
+			continue
+		}
+		if filter.Status != "" && s.Status != filter.Status {
+			continue
+		}
+		if filter.CashierID != "" && s.CashierID != filter.CashierID {
+			continue
+		}
+		list = append(list, *s)
+	}
+	return list, nil
+}
+
 type fakeDebtRepo struct {
 	debts  map[string]*model.Debt
 	txRepo *fakeTransactionRepo
@@ -293,6 +421,14 @@ func (f *fakeDebtRepo) FindByID(_ context.Context, businessID, id string) (*mode
 	}
 	hydrated := f.hydrate(d)
 	return &hydrated, nil
+}
+
+func (f *fakeDebtRepo) GetReminderData(_ context.Context, businessID, id string) (string, *model.Debt, error) {
+	d, err := f.FindByID(context.Background(), businessID, id)
+	if err != nil {
+		return "", nil, err
+	}
+	return "Warung Maju", d, nil
 }
 
 func (f *fakeDebtRepo) UpdateDueDate(_ context.Context, businessID, id string, dueDate *string) (*model.Debt, error) {
@@ -530,6 +666,38 @@ func (f *fakeReportRepo) GetDebtsForExport(_ context.Context, _ string, _ model.
 
 func (f *fakeReportRepo) GetExpensesForExport(_ context.Context, _, _, _, _ string) ([]model.Expense, error) {
 	return f.expenses, nil
+}
+
+func (f *fakeReportRepo) GetDebtAgingReport(_ context.Context, _ string) (*model.DebtAgingReportResponse, error) {
+	return &model.DebtAgingReportResponse{
+		TotalOpenCount:   2,
+		TotalOpenAmount:  110000,
+		Current:          model.DebtAgingBucket{Count: 1, Amount: 50000},
+		Overdue8To30Days: model.DebtAgingBucket{Count: 1, Amount: 60000},
+		TopDebtors:       []model.TopDebtorItem{{CustomerID: "cust-1", CustomerName: "Pak Slamet", OpenCount: 1, TotalDebt: 60000, OverdueDebt: 60000}},
+	}, nil
+}
+
+func (f *fakeReportRepo) GetCashierPerformance(_ context.Context, _, startDate, endDate string) (*model.CashierPerformanceResponse, error) {
+	return &model.CashierPerformanceResponse{
+		StartDate: startDate,
+		EndDate:   endDate,
+		Cashiers: []model.CashierPerformanceItem{
+			{CashierID: "cashier-pos-001", CashierName: "Kasir 1", TotalTransactions: 4, TotalSales: 400000, AverageBasketSize: 100000},
+		},
+	}, nil
+}
+
+func (f *fakeReportRepo) GetPaymentMethodAnalytics(_ context.Context, _, startDate, endDate string) (*model.PaymentMethodAnalyticsResponse, error) {
+	return &model.PaymentMethodAnalyticsResponse{
+		StartDate:   startDate,
+		EndDate:     endDate,
+		TotalAmount: 200000,
+		Methods: []model.PaymentMethodAnalyticsItem{
+			{Method: "cash", TotalAmount: 120000, PaymentCount: 3, Percentage: 60},
+			{Method: "qris", TotalAmount: 80000, PaymentCount: 2, Percentage: 40},
+		},
+	}, nil
 }
 
 func TestNormalizeAndValidateTransactionPayments(t *testing.T) {
@@ -1218,5 +1386,220 @@ func TestPOSFinanceProEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(resp.Header.Get("Content-Disposition"), "laporan-pengeluaran-2026-04-01-to-2026-04-30.csv") {
 		t.Errorf("unexpected expenses csv filename header: %q", resp.Header.Get("Content-Disposition"))
+	}
+
+	previewPayload, _ := json.Marshal(model.CreateTransactionRequest{
+		Items:           []model.CheckoutItemRequest{{ProductID: &prodID, Qty: 2}},
+		DiscountPercent: 10,
+		PaidAmount:      100000,
+		PaymentMethod:   "cash",
+	})
+	reqPreview := httptest.NewRequest(http.MethodPost, "/api/v1/pos/transactions/preview", bytes.NewReader(previewPayload))
+	reqPreview.Header.Set("Authorization", "bearer "+cashierToken)
+	reqPreview.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqPreview)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on preview transaction, got %d err=%v", resp.StatusCode, err)
+	}
+	var previewResp struct {
+		Data model.TransactionPreviewResponse `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&previewResp); err != nil {
+		t.Fatalf("failed decoding preview: %v", err)
+	}
+	if previewResp.Data.Discount != 10000 || previewResp.Data.Total != 90000 || previewResp.Data.ChangeAmount != 10000 {
+		t.Errorf("unexpected preview calculation: %+v", previewResp.Data)
+	}
+
+	openShiftBody, _ := json.Marshal(model.OpenShiftRequest{OpeningCash: 100000, Note: "Modal pagi"})
+	reqOpenShift := httptest.NewRequest(http.MethodPost, "/api/v1/pos/shifts/open", bytes.NewReader(openShiftBody))
+	reqOpenShift.Header.Set("Authorization", "Bearer "+cashierToken)
+	reqOpenShift.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqOpenShift)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on open shift, got %d err=%v", resp.StatusCode, err)
+	}
+
+	reqOpenDup := httptest.NewRequest(http.MethodPost, "/api/v1/pos/shifts/open", bytes.NewReader(openShiftBody))
+	reqOpenDup.Header.Set("Authorization", "Bearer "+cashierToken)
+	reqOpenDup.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqOpenDup)
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate open shift, got %d err=%v", resp.StatusCode, err)
+	}
+
+	reqCurShift := httptest.NewRequest(http.MethodGet, "/api/v1/pos/shifts/current", nil)
+	reqCurShift.Header.Set("Authorization", "Bearer "+cashierToken)
+	resp, err = app.Test(reqCurShift)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on current shift, got %d err=%v", resp.StatusCode, err)
+	}
+
+	closeShiftBody, _ := json.Marshal(model.CloseShiftRequest{ActualCash: 145000, Note: "Kurang 5rb"})
+	reqCloseShift := httptest.NewRequest(http.MethodPost, "/api/v1/pos/shifts/close", bytes.NewReader(closeShiftBody))
+	reqCloseShift.Header.Set("Authorization", "Bearer "+cashierToken)
+	reqCloseShift.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqCloseShift)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on close shift, got %d err=%v", resp.StatusCode, err)
+	}
+	var closeShiftResp struct {
+		Data model.CashierShift `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&closeShiftResp); err != nil {
+		t.Fatalf("failed decoding close shift: %v", err)
+	}
+	if closeShiftResp.Data.Status != "closed" || closeShiftResp.Data.CashDifference == nil || *closeShiftResp.Data.CashDifference != -5000 {
+		t.Errorf("unexpected close shift reconciliation: %+v", closeShiftResp.Data)
+	}
+
+	reqShifts := httptest.NewRequest(http.MethodGet, "/api/v1/pos/shifts?status=closed", nil)
+	reqShifts.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = app.Test(reqShifts)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on list shifts, got %d err=%v", resp.StatusCode, err)
+	}
+
+	debtRepo.debts["debt-upcoming"].CustomerPhone = "0812-3456-7890"
+	reqReminder := httptest.NewRequest(http.MethodGet, "/api/v1/pos/debts/debt-upcoming/reminder", nil)
+	reqReminder.Header.Set("Authorization", "Bearer "+cashierToken)
+	resp, err = app.Test(reqReminder)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on debt reminder, got %d err=%v", resp.StatusCode, err)
+	}
+	var reminderResp struct {
+		Data model.DebtReminder `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reminderResp); err != nil {
+		t.Fatalf("failed decoding reminder: %v", err)
+	}
+	if !strings.HasPrefix(reminderResp.Data.WhatsAppURL, "https://wa.me/6281234567890?text=") {
+		t.Errorf("unexpected whatsapp url: %q", reminderResp.Data.WhatsAppURL)
+	}
+
+	reqAging := httptest.NewRequest(http.MethodGet, "/api/v1/owner/reports/debt-aging", nil)
+	reqAging.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = app.Test(reqAging)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on debt aging report, got %d err=%v", resp.StatusCode, err)
+	}
+
+	reqPerf := httptest.NewRequest(http.MethodGet, "/api/v1/owner/reports/cashier-performance?start_date=2026-04-01&end_date=2026-04-30", nil)
+	reqPerf.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = app.Test(reqPerf)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on cashier performance report, got %d err=%v", resp.StatusCode, err)
+	}
+
+	reqPayAnalytics := httptest.NewRequest(http.MethodGet, "/api/v1/owner/reports/payment-methods?start_date=2026-04-01&end_date=2026-04-30", nil)
+	reqPayAnalytics.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = app.Test(reqPayAnalytics)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on payment method analytics, got %d err=%v", resp.StatusCode, err)
+	}
+
+	badRegBody, _ := json.Marshal(model.RegisterOwnerRequest{Name: "Test", Email: "invalid", Password: "123", BusinessName: "Warung"})
+	reqBadReg := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", bytes.NewReader(badRegBody))
+	reqBadReg.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqBadReg)
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid register input, got %d err=%v", resp.StatusCode, err)
+	}
+}
+
+func TestDebtReminderFormatting(t *testing.T) {
+	if got := service.FormatWhatsAppNumber("0812-3456-7890"); got != "6281234567890" {
+		t.Errorf("expected 6281234567890, got %q", got)
+	}
+	if got := service.FormatWhatsAppNumber("+62 811 222 333"); got != "62811222333" {
+		t.Errorf("expected 62811222333, got %q", got)
+	}
+
+	due := "2026-04-10"
+	msg, wa := service.BuildDebtReminderMessage("Warung Barokah", &model.Debt{
+		InvoiceNo:     "INV-001",
+		CustomerName:  "Pak Budi",
+		CustomerPhone: "0812345678",
+		Remaining:     50000,
+		DueDate:       &due,
+		IsOverdue:     true,
+		DaysOverdue:   5,
+	})
+	if !strings.Contains(msg, "Pak Budi") || !strings.Contains(msg, "Warung Barokah") || !strings.Contains(msg, "terlambat 5 hari") {
+		t.Errorf("unexpected reminder message: %q", msg)
+	}
+	if !strings.HasPrefix(wa, "https://wa.me/62812345678?text=") {
+		t.Errorf("unexpected whatsapp url: %q", wa)
+	}
+}
+
+func TestPgErrorTranslationAndAuthFixes(t *testing.T) {
+	app := fiber.New()
+	app.Get("/pg-uuid", func(c *fiber.Ctx) error {
+		return helper.TranslateError(c, &pgconn.PgError{Code: "22P02", Message: "invalid input syntax for type uuid"})
+	})
+	app.Get("/pg-unique", func(c *fiber.Ctx) error {
+		return helper.TranslateError(c, &pgconn.PgError{Code: "23505", Message: "duplicate key"})
+	})
+	app.Get("/pg-fk", func(c *fiber.Ctx) error {
+		return helper.TranslateError(c, &pgconn.PgError{Code: "23503", Message: "foreign key violation"})
+	})
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/pg-uuid", nil))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 22P02, got %d err=%v", resp.StatusCode, err)
+	}
+
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/pg-unique", nil))
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for 23505, got %d err=%v", resp.StatusCode, err)
+	}
+
+	resp, err = app.Test(httptest.NewRequest(http.MethodGet, "/pg-fk", nil))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 23503, got %d err=%v", resp.StatusCode, err)
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("failed hashing password: %v", err)
+	}
+	userRepo := newFakeUserRepo()
+	userRepo.users["u-inactive"] = &model.User{
+		ID:           "u-inactive",
+		Name:         "Kasir Nonaktif",
+		Email:        "inactive@warungku.id",
+		PasswordHash: string(hash),
+		Role:         "cashier",
+		IsActive:     false,
+	}
+	authSvc := service.NewAuthService(userRepo, "test-secret", 60)
+	app.Post("/login", authSvc.Login)
+
+	loginBody, _ := json.Marshal(model.LoginRequest{Email: "inactive@warungku.id", Password: "secret123"})
+	reqLogin := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(loginBody))
+	reqLogin.Header.Set("Content-Type", "application/json")
+	resp, err = app.Test(reqLogin)
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for inactive user login, got %d err=%v", resp.StatusCode, err)
+	}
+
+	_, _, _, err = service.NormalizeAndValidateTransactionPayments(model.CreateTransactionRequest{
+		Discount:        5000,
+		DiscountPercent: 10,
+		PaymentMethod:   "cash",
+		PaidAmount:      50000,
+	})
+	if !errors.Is(err, helper.ErrBadRequest) {
+		t.Errorf("expected ErrBadRequest when both discount and discount_percent set, got %v", err)
+	}
+
+	_, _, _, err = service.NormalizeAndValidateTransactionPayments(model.CreateTransactionRequest{
+		DiscountPercent: 120,
+		PaymentMethod:   "cash",
+		PaidAmount:      50000,
+	})
+	if !errors.Is(err, helper.ErrBadRequest) {
+		t.Errorf("expected ErrBadRequest for discount_percent > 100, got %v", err)
 	}
 }
