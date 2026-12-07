@@ -3,9 +3,11 @@ package service
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"warungku/app/model"
 	"warungku/app/repository"
@@ -20,6 +22,7 @@ type DebtService interface {
 	FindOverdue(c *fiber.Ctx) error
 	GetSummary(c *fiber.Ctx) error
 	FindByID(c *fiber.Ctx) error
+	GetReminder(c *fiber.Ctx) error
 	UpdateDueDate(c *fiber.Ctx) error
 	Pay(c *fiber.Ctx) error
 }
@@ -47,6 +50,65 @@ func ComputeDebtOverdueStatus(status string, dueDate *string, now time.Time) (bo
 	}
 	days := int(today.Sub(dueDay).Hours() / 24)
 	return true, days
+}
+
+func FormatWhatsAppNumber(phone string) string {
+	var digits strings.Builder
+	for _, r := range phone {
+		if unicode.IsDigit(r) {
+			digits.WriteRune(r)
+		}
+	}
+	cleaned := digits.String()
+	if cleaned == "" {
+		return ""
+	}
+	if strings.HasPrefix(cleaned, "0") {
+		return "62" + cleaned[1:]
+	}
+	return cleaned
+}
+
+func BuildDebtReminderMessage(businessName string, debt *model.Debt) (string, string) {
+	store := strings.TrimSpace(businessName)
+	if store == "" {
+		store = "WarungKu"
+	}
+	customer := strings.TrimSpace(debt.CustomerName)
+	if customer == "" {
+		customer = "Pelanggan"
+	}
+
+	dueText := ""
+	if debt.DueDate != nil && strings.TrimSpace(*debt.DueDate) != "" {
+		if debt.IsOverdue {
+			dueText = fmt.Sprintf(" dengan jatuh tempo %s (terlambat %d hari)", *debt.DueDate, debt.DaysOverdue)
+		} else {
+			dueText = fmt.Sprintf(" dengan jatuh tempo %s", *debt.DueDate)
+		}
+	}
+
+	invoicePart := ""
+	if strings.TrimSpace(debt.InvoiceNo) != "" {
+		invoicePart = fmt.Sprintf(" untuk nota %s", debt.InvoiceNo)
+	}
+
+	message := fmt.Sprintf(
+		"Halo %s, ini pengingat ramah dari %s. Sisa tagihan kasbon Anda%s sebesar Rp %.2f%s. Terima kasih atas kerja samanya.",
+		customer,
+		store,
+		invoicePart,
+		debt.Remaining,
+		dueText,
+	)
+
+	waNumber := FormatWhatsAppNumber(debt.CustomerPhone)
+	waURL := ""
+	if waNumber != "" {
+		waURL = fmt.Sprintf("https://wa.me/%s?text=%s", waNumber, url.QueryEscape(message))
+	}
+
+	return message, waURL
 }
 
 func ParseDebtFilter(status, customerID, overdueParam, dueBefore, dueAfter string) (model.DebtFilter, error) {
@@ -186,6 +248,46 @@ func (s *debtService) FindByID(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(debt))
+}
+
+func (s *debtService) GetReminder(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	businessName, debt, err := s.debtRepo.GetReminderData(c.Context(), businessID, id)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if debt.Status != "open" {
+		return helper.TranslateError(c, fmt.Errorf("%w: pengingat hanya tersedia untuk utang yang masih terbuka", helper.ErrBadRequest))
+	}
+
+	message, waURL := BuildDebtReminderMessage(businessName, debt)
+
+	reminder := model.DebtReminder{
+		DebtID:        debt.ID,
+		InvoiceNo:     debt.InvoiceNo,
+		BusinessName:  businessName,
+		CustomerName:  debt.CustomerName,
+		CustomerPhone: debt.CustomerPhone,
+		Remaining:     debt.Remaining,
+		DueDate:       debt.DueDate,
+		IsOverdue:     debt.IsOverdue,
+		DaysOverdue:   debt.DaysOverdue,
+		Status:        debt.Status,
+		Message:       message,
+		WhatsAppURL:   waURL,
+	}
+
+	return c.JSON(helper.SuccessResponse(reminder))
 }
 
 func (s *debtService) UpdateDueDate(c *fiber.Ctx) error {

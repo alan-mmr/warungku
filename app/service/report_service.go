@@ -22,6 +22,9 @@ type ReportService interface {
 	TopProducts(c *fiber.Ctx) error
 	CashierSummary(c *fiber.Ctx) error
 	DynamicFinancialReport(c *fiber.Ctx) error
+	DebtAgingReport(c *fiber.Ctx) error
+	CashierPerformance(c *fiber.Ctx) error
+	PaymentMethodAnalytics(c *fiber.Ctx) error
 	ExportCSV(c *fiber.Ctx) error
 	ExportDebtsCSV(c *fiber.Ctx) error
 	ExportExpensesCSV(c *fiber.Ctx) error
@@ -577,4 +580,80 @@ func (s *reportService) ExportExpensesCSV(c *fiber.Ctx) error {
 	c.Set("Cache-Control", "no-store")
 
 	return c.Status(fiber.StatusOK).Send(csvBytes)
+}
+
+func (s *reportService) DebtAgingReport(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	report, err := s.reportRepo.GetDebtAgingReport(c.Context(), businessID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if report.TopDebtors == nil {
+		report.TopDebtors = []model.TopDebtorItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(report))
+}
+
+func (s *reportService) CashierPerformance(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	startDate, endDate, err := ResolveExportDateRange(
+		c.Query("start_date"),
+		c.Query("end_date"),
+		c.Query("month"),
+		c.Query("date"),
+		time.Now(),
+	)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	report, err := s.reportRepo.GetCashierPerformance(c.Context(), businessID, startDate, endDate)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if report.Cashiers == nil {
+		report.Cashiers = []model.CashierPerformanceItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(report))
+}
+
+func (s *reportService) PaymentMethodAnalytics(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	startDate, endDate, err := ResolveExportDateRange(
+		c.Query("start_date"),
+		c.Query("end_date"),
+		c.Query("month"),
+		c.Query("date"),
+		time.Now(),
+	)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	report, err := s.reportRepo.GetPaymentMethodAnalytics(c.Context(), businessID, startDate, endDate)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if report.Methods == nil {
+		report.Methods = []model.PaymentMethodAnalyticsItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(report))
 }

@@ -88,6 +88,9 @@ func SetupRoutes(
 		owner.Get("/reports/monthly", reportService.MonthlyReport)
 		owner.Get("/reports/top-products", reportService.TopProducts)
 		owner.Get("/reports/financial", reportService.DynamicFinancialReport)
+		owner.Get("/reports/debt-aging", reportService.DebtAgingReport)
+		owner.Get("/reports/cashier-performance", reportService.CashierPerformance)
+		owner.Get("/reports/payment-methods", reportService.PaymentMethodAnalytics)
 		owner.Get("/reports/export/csv", reportService.ExportCSV)
 		owner.Get("/reports/export/debts-csv", reportService.ExportDebtsCSV)
 		owner.Get("/reports/export/expenses-csv", reportService.ExportExpensesCSV)
@@ -117,17 +120,23 @@ func SetupRoutes(
 		pos.Get("/customers/:id/summary", customerService.GetSummary)
 	}
 	if txService != nil {
+		pos.Post("/transactions/preview", txService.Preview)
 		pos.Post("/transactions", txService.Create)
 		pos.Get("/transactions", txService.FindAll)
 		pos.Get("/transactions/:id", txService.FindByID)
 		pos.Get("/transactions/:id/receipt", txService.GetReceipt)
 		pos.Get("/transactions/:id/payments", txService.GetPayments)
+		pos.Post("/shifts/open", txService.OpenShift)
+		pos.Get("/shifts/current", txService.GetCurrentShift)
+		pos.Post("/shifts/close", txService.CloseShift)
+		pos.Get("/shifts", txService.FindShifts)
 	}
 	if debtService != nil {
 		pos.Get("/debts", debtService.FindAll)
 		pos.Get("/debts/summary", debtService.GetSummary)
 		pos.Get("/debts/overdue", debtService.FindOverdue)
 		pos.Get("/debts/:id", debtService.FindByID)
+		pos.Get("/debts/:id/reminder", debtService.GetReminder)
 		pos.Patch("/debts/:id/due-date", debtService.UpdateDueDate)
 		pos.Post("/debts/:id/payments", debtService.Pay)
 	}

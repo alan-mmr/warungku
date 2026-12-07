@@ -17,8 +17,14 @@ func NewDatabasePool(databaseURL string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("gagal parsing database url: %w", err)
 	}
 
-	poolConfig.MaxConns = 15
-	poolConfig.MinConns = 2
+	maxConns := int32(getEnvInt("DB_MAX_CONNS", 15))
+	minConns := int32(getEnvInt("DB_MIN_CONNS", 2))
+	if minConns > maxConns {
+		minConns = maxConns
+	}
+
+	poolConfig.MaxConns = maxConns
+	poolConfig.MinConns = minConns
 	poolConfig.MaxConnLifetime = 1 * time.Hour
 	poolConfig.MaxConnIdleTime = 15 * time.Minute
 
@@ -28,6 +34,7 @@ func NewDatabasePool(databaseURL string) (*pgxpool.Pool, error) {
 	}
 
 	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
 		return nil, fmt.Errorf("gagal ping database postgres: %w", err)
 	}
 

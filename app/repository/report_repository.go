@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -18,6 +19,9 @@ type ReportRepository interface {
 	GetTopProducts(ctx context.Context, businessID string, limit int) ([]model.TopProductItem, error)
 	GetCashierSummary(ctx context.Context, businessID, date string) (*model.CashierSummaryResponse, error)
 	GetDynamicFinancialReport(ctx context.Context, businessID, startDate, endDate string) (*model.DynamicFinancialReportResponse, error)
+	GetDebtAgingReport(ctx context.Context, businessID string) (*model.DebtAgingReportResponse, error)
+	GetCashierPerformance(ctx context.Context, businessID, startDate, endDate string) (*model.CashierPerformanceResponse, error)
+	GetPaymentMethodAnalytics(ctx context.Context, businessID, startDate, endDate string) (*model.PaymentMethodAnalyticsResponse, error)
 	GetFinancialExportData(ctx context.Context, businessID, startDate, endDate string) (*model.FinancialExportData, error)
 	GetDebtsForExport(ctx context.Context, businessID string, filter model.DebtFilter) ([]model.Debt, error)
 	GetExpensesForExport(ctx context.Context, businessID, startDate, endDate, category string) ([]model.Expense, error)
@@ -250,7 +254,15 @@ func (r *reportRepository) GetCashierSummary(ctx context.Context, businessID, da
 					WHEN t.payment_method IN ('cash', 'qris', 'transfer') THEN t.payment_method
 					ELSE 'cash'
 				END AS method,
-				t.paid_amount AS amount
+				GREATEST(
+					t.paid_amount - COALESCE((
+						SELECT SUM(dp.amount)
+						FROM debt_payments dp
+						JOIN debts d ON dp.debt_id = d.id
+						WHERE d.transaction_id = t.id
+					), 0),
+					0
+				) AS amount
 			FROM transactions t
 			WHERE t.business_id = $1
 			  AND t.status != 'void'
@@ -260,6 +272,7 @@ func (r *reportRepository) GetCashierSummary(ctx context.Context, businessID, da
 				SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id
 			  )
 		) combined_sales_payments
+		WHERE amount > 0
 		GROUP BY method
 	`
 	salesRows, err := r.pool.Query(ctx, salesPayQuery, businessID, date)
@@ -593,7 +606,7 @@ func (r *reportRepository) GetFinancialExportData(ctx context.Context, businessI
 			t.discount,
 			t.total,
 			t.paid_amount,
-			COALESCE(i.total_cogs, 0),
+			CASE WHEN t.status = 'void' THEN 0 ELSE COALESCE(i.total_cogs, 0) END,
 			CASE WHEN t.status = 'void' THEN 0 ELSE t.total - COALESCE(i.total_cogs, 0) END,
 			COALESCE(t.note, '')
 		FROM transactions t
@@ -789,4 +802,218 @@ func (r *reportRepository) GetExpensesForExport(ctx context.Context, businessID,
 	}
 
 	return expenses, nil
+}
+
+func (r *reportRepository) GetDebtAgingReport(ctx context.Context, businessID string) (*model.DebtAgingReportResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	report := &model.DebtAgingReportResponse{
+		TopDebtors: []model.TopDebtorItem{},
+	}
+
+	bucketQuery := `
+		SELECT
+			COUNT(id),
+			COALESCE(SUM(remaining), 0),
+			COUNT(id) FILTER (WHERE due_date IS NULL OR due_date >= CURRENT_DATE),
+			COALESCE(SUM(remaining) FILTER (WHERE due_date IS NULL OR due_date >= CURRENT_DATE), 0),
+			COUNT(id) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) BETWEEN 1 AND 7),
+			COALESCE(SUM(remaining) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) BETWEEN 1 AND 7), 0),
+			COUNT(id) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) BETWEEN 8 AND 30),
+			COALESCE(SUM(remaining) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) BETWEEN 8 AND 30), 0),
+			COUNT(id) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) > 30),
+			COALESCE(SUM(remaining) FILTER (WHERE due_date IS NOT NULL AND (CURRENT_DATE - due_date) > 30), 0)
+		FROM debts
+		WHERE business_id = $1 AND status = 'open'
+	`
+	if err := r.pool.QueryRow(ctx, bucketQuery, businessID).Scan(
+		&report.TotalOpenCount,
+		&report.TotalOpenAmount,
+		&report.Current.Count,
+		&report.Current.Amount,
+		&report.Overdue1To7Days.Count,
+		&report.Overdue1To7Days.Amount,
+		&report.Overdue8To30Days.Count,
+		&report.Overdue8To30Days.Amount,
+		&report.OverdueOver30Days.Count,
+		&report.OverdueOver30Days.Amount,
+	); err != nil {
+		return nil, err
+	}
+
+	debtorsQuery := `
+		SELECT
+			d.customer_id,
+			COALESCE(c.name, ''),
+			COALESCE(c.phone, ''),
+			COUNT(d.id),
+			COALESCE(SUM(d.remaining), 0),
+			COALESCE(SUM(CASE WHEN d.due_date IS NOT NULL AND d.due_date < CURRENT_DATE THEN d.remaining ELSE 0 END), 0)
+		FROM debts d
+		LEFT JOIN customers c ON d.customer_id = c.id
+		WHERE d.business_id = $1 AND d.status = 'open'
+		GROUP BY d.customer_id, c.name, c.phone
+		ORDER BY SUM(d.remaining) DESC
+		LIMIT 10
+	`
+	rows, err := r.pool.Query(ctx, debtorsQuery, businessID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var item model.TopDebtorItem
+		if err := rows.Scan(
+			&item.CustomerID,
+			&item.CustomerName,
+			&item.CustomerPhone,
+			&item.OpenCount,
+			&item.TotalDebt,
+			&item.OverdueDebt,
+		); err != nil {
+			return nil, err
+		}
+		report.TopDebtors = append(report.TopDebtors, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return report, nil
+}
+
+func (r *reportRepository) GetCashierPerformance(ctx context.Context, businessID, startDate, endDate string) (*model.CashierPerformanceResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT
+			COALESCE(t.cashier_id::text, ''),
+			COALESCE(u.name, 'Tidak Diketahui'),
+			COUNT(t.id) FILTER (WHERE t.status != 'void'),
+			COUNT(t.id) FILTER (WHERE t.status = 'void'),
+			COALESCE(SUM(t.total) FILTER (WHERE t.status != 'void'), 0)
+		FROM transactions t
+		LEFT JOIN users u ON t.cashier_id = u.id
+		WHERE t.business_id = $1
+		  AND DATE(t.created_at) >= $2::date
+		  AND DATE(t.created_at) <= $3::date
+		GROUP BY t.cashier_id, u.name
+		ORDER BY COALESCE(SUM(t.total) FILTER (WHERE t.status != 'void'), 0) DESC
+	`
+	rows, err := r.pool.Query(ctx, query, businessID, startDate, endDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cashiers := []model.CashierPerformanceItem{}
+	for rows.Next() {
+		var item model.CashierPerformanceItem
+		if err := rows.Scan(
+			&item.CashierID,
+			&item.CashierName,
+			&item.TotalTransactions,
+			&item.VoidTransactions,
+			&item.TotalSales,
+		); err != nil {
+			return nil, err
+		}
+		if item.TotalTransactions > 0 {
+			item.AverageBasketSize = math.Round((item.TotalSales/float64(item.TotalTransactions))*100) / 100
+		}
+		cashiers = append(cashiers, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return &model.CashierPerformanceResponse{
+		StartDate: startDate,
+		EndDate:   endDate,
+		Cashiers:  cashiers,
+	}, nil
+}
+
+func (r *reportRepository) GetPaymentMethodAnalytics(ctx context.Context, businessID, startDate, endDate string) (*model.PaymentMethodAnalyticsResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT method, COALESCE(SUM(amount), 0), COUNT(*)
+		FROM (
+			SELECT tp.method AS method, tp.amount AS amount
+			FROM transaction_payments tp
+			JOIN transactions t ON tp.transaction_id = t.id
+			WHERE t.business_id = $1
+			  AND t.status != 'void'
+			  AND DATE(tp.paid_at) >= $2::date
+			  AND DATE(tp.paid_at) <= $3::date
+			UNION ALL
+			SELECT
+				CASE
+					WHEN t.payment_method IN ('cash', 'qris', 'transfer') THEN t.payment_method
+					ELSE 'cash'
+				END AS method,
+				GREATEST(
+					t.paid_amount - COALESCE((
+						SELECT SUM(dp.amount)
+						FROM debt_payments dp
+						JOIN debts d ON dp.debt_id = d.id
+						WHERE d.transaction_id = t.id
+					), 0),
+					0
+				) AS amount
+			FROM transactions t
+			WHERE t.business_id = $1
+			  AND t.status != 'void'
+			  AND t.paid_amount > 0
+			  AND DATE(t.created_at) >= $2::date
+			  AND DATE(t.created_at) <= $3::date
+			  AND NOT EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+		) all_payments
+		WHERE amount > 0
+		GROUP BY method
+		ORDER BY SUM(amount) DESC, method ASC
+	`
+	rows, err := r.pool.Query(ctx, query, businessID, startDate, endDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var methods []model.PaymentMethodAnalyticsItem
+	var totalAmount float64
+	for rows.Next() {
+		var item model.PaymentMethodAnalyticsItem
+		if err := rows.Scan(&item.Method, &item.TotalAmount, &item.PaymentCount); err != nil {
+			return nil, err
+		}
+		totalAmount += item.TotalAmount
+		methods = append(methods, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range methods {
+		if totalAmount > 0 {
+			methods[i].Percentage = math.Round(((methods[i].TotalAmount/totalAmount)*100)*100) / 100
+		}
+	}
+	if methods == nil {
+		methods = []model.PaymentMethodAnalyticsItem{}
+	}
+
+	return &model.PaymentMethodAnalyticsResponse{
+		StartDate:   startDate,
+		EndDate:     endDate,
+		TotalAmount: totalAmount,
+		Methods:     methods,
+	}, nil
 }

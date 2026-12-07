@@ -41,18 +41,34 @@ func (s *authService) RegisterOwner(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrBadRequest)
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.BusinessName = strings.TrimSpace(req.BusinessName)
+	req.BusinessType = strings.TrimSpace(req.BusinessType)
+	req.Address = strings.TrimSpace(req.Address)
+	req.Phone = strings.TrimSpace(req.Phone)
+
 	if req.Email == "" || req.Password == "" || req.Name == "" || req.BusinessName == "" {
-		return helper.TranslateError(c, errors.New("nama, email, password, dan nama usaha wajib diisi"))
+		return helper.TranslateError(c, fmt.Errorf("%w: nama, email, password, dan nama usaha wajib diisi", helper.ErrBadRequest))
+	}
+	if !strings.Contains(req.Email, "@") {
+		return helper.TranslateError(c, fmt.Errorf("%w: format email tidak valid", helper.ErrBadRequest))
+	}
+	if len(req.Password) < 6 {
+		return helper.TranslateError(c, fmt.Errorf("%w: password minimal 6 karakter", helper.ErrBadRequest))
+	}
+	if req.BusinessType == "" {
+		req.BusinessType = "Umum"
 	}
 
-	// Cek apakah email sudah terdaftar
 	existing, err := s.userRepo.FindByEmail(c.Context(), req.Email)
 	if err == nil && existing != nil {
 		return helper.TranslateError(c, helper.ErrConflict)
 	}
+	if err != nil && !errors.Is(err, helper.ErrNotFound) {
+		return helper.TranslateError(c, err)
+	}
 
-	// Hash password
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		return helper.TranslateError(c, helper.ErrInternalServer)
@@ -78,7 +94,6 @@ func (s *authService) RegisterOwner(c *fiber.Ctx) error {
 		return helper.TranslateError(c, err)
 	}
 
-	// Generate JWT Access Token
 	token, err := helper.GenerateAccessToken(helper.JWTPayload{
 		UserID:     user.ID,
 		BusinessID: user.BusinessID,
@@ -101,13 +116,20 @@ func (s *authService) Login(c *fiber.Ctx) error {
 	}
 
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	if req.Email == "" || req.Password == "" {
+		return helper.TranslateError(c, fmt.Errorf("%w: email dan password wajib diisi", helper.ErrBadRequest))
+	}
+
 	user, err := s.userRepo.FindByEmail(c.Context(), req.Email)
 	if err != nil {
-		return helper.TranslateError(c, helper.ErrUnauthorized)
+		if errors.Is(err, helper.ErrNotFound) {
+			return helper.TranslateError(c, helper.ErrUnauthorized)
+		}
+		return helper.TranslateError(c, err)
 	}
 
 	if !user.IsActive {
-		return helper.TranslateError(c, errors.New("akun dinonaktifkan"))
+		return helper.TranslateError(c, fmt.Errorf("%w: akun dinonaktifkan", helper.ErrForbidden))
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
@@ -143,7 +165,6 @@ func (s *authService) GetMe(c *fiber.Ctx) error {
 	return c.JSON(helper.SuccessResponse(user))
 }
 
-// ValidatePasswordChange validates old and new password inputs before hashing.
 func ValidatePasswordChange(req model.ChangePasswordRequest) error {
 	if req.OldPassword == "" || req.NewPassword == "" {
 		return fmt.Errorf("%w: password lama dan password baru wajib diisi", helper.ErrBadRequest)

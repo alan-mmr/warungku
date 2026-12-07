@@ -17,6 +17,7 @@ type DebtRepository interface {
 	FindOverdue(ctx context.Context, businessID string) ([]model.Debt, error)
 	GetSummary(ctx context.Context, businessID string, dueWithinDays int) (*model.DebtSummary, error)
 	FindByID(ctx context.Context, businessID, id string) (*model.Debt, error)
+	GetReminderData(ctx context.Context, businessID, id string) (string, *model.Debt, error)
 	UpdateDueDate(ctx context.Context, businessID, id string, dueDate *string) (*model.Debt, error)
 	PayDebt(ctx context.Context, businessID, debtID string, payment *model.DebtPayment) error
 }
@@ -278,6 +279,25 @@ func (r *debtRepository) FindByID(ctx context.Context, businessID, id string) (*
 	return &d, nil
 }
 
+func (r *debtRepository) GetReminderData(ctx context.Context, businessID, id string) (string, *model.Debt, error) {
+	if r.pool == nil {
+		return "", nil, helper.ErrInternalServer
+	}
+
+	debt, err := r.FindByID(ctx, businessID, id)
+	if err != nil {
+		return "", nil, err
+	}
+
+	var businessName string
+	err = r.pool.QueryRow(ctx, "SELECT COALESCE(name, '') FROM businesses WHERE id = $1", businessID).Scan(&businessName)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, err
+	}
+
+	return businessName, debt, nil
+}
+
 func (r *debtRepository) UpdateDueDate(ctx context.Context, businessID, id string, dueDate *string) (*model.Debt, error) {
 	if r.pool == nil {
 		return nil, helper.ErrInternalServer
@@ -349,12 +369,17 @@ func (r *debtRepository) PayDebt(ctx context.Context, businessID, debtID string,
 		return fmt.Errorf("%w: utang ini sudah dibatalkan", helper.ErrBadRequest)
 	}
 
-	if payment.Amount <= 0 {
+	payAmount := roundMoney(payment.Amount)
+	if payAmount <= 0 {
 		return fmt.Errorf("%w: nominal pembayaran harus lebih dari 0", helper.ErrBadRequest)
 	}
-	if payment.Amount > remaining {
-		return fmt.Errorf("%w: nominal pembayaran (%v) melebihi sisa utang (%v)", helper.ErrBadRequest, payment.Amount, remaining)
+	if payAmount > roundMoney(remaining)+0.001 {
+		return fmt.Errorf("%w: nominal pembayaran (%v) melebihi sisa utang (%v)", helper.ErrBadRequest, payAmount, remaining)
 	}
+	if payAmount > remaining {
+		payAmount = remaining
+	}
+	payment.Amount = payAmount
 
 	payQuery := `
 		INSERT INTO debt_payments (debt_id, amount, method, note, received_by, paid_at)
@@ -368,9 +393,9 @@ func (r *debtRepository) PayDebt(ctx context.Context, businessID, debtID string,
 	}
 	payment.DebtID = debtID
 
-	newRemaining := remaining - payment.Amount
+	newRemaining := roundMoney(remaining - payment.Amount)
 	newStatus := "open"
-	if newRemaining <= 0 {
+	if newRemaining <= 0.005 {
 		newRemaining = 0
 		newStatus = "paid"
 	}
@@ -389,7 +414,7 @@ func (r *debtRepository) PayDebt(ctx context.Context, businessID, debtID string,
 		return err
 	}
 	if err == nil && txStatus != "void" {
-		newTxPaid := txPaid + payment.Amount
+		newTxPaid := roundMoney(txPaid + payment.Amount)
 		newTxStatus := txStatus
 		if newStatus == "paid" || newTxPaid >= txTotal {
 			newTxStatus = "paid"

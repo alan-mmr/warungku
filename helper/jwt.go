@@ -2,6 +2,7 @@ package helper
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -19,11 +20,19 @@ type JWTClaims struct {
 }
 
 func GenerateAccessToken(payload JWTPayload, secret string, expMinutes int) (string, error) {
+	if strings.TrimSpace(secret) == "" {
+		return "", errors.New("jwt secret tidak boleh kosong")
+	}
+	if expMinutes <= 0 {
+		expMinutes = 60
+	}
+
+	now := time.Now()
 	claims := JWTClaims{
 		JWTPayload: payload,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Duration(expMinutes) * time.Minute)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(time.Duration(expMinutes) * time.Minute)),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
 
@@ -32,13 +41,16 @@ func GenerateAccessToken(payload JWTPayload, secret string, expMinutes int) (str
 }
 
 func ParseAccessToken(tokenString string, secret string) (*JWTPayload, error) {
+	if strings.TrimSpace(tokenString) == "" || strings.TrimSpace(secret) == "" {
+		return nil, errors.New("token tidak valid")
+	}
+
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(t *jwt.Token) (interface{}, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("metode signing token tidak valid")
 		}
 		return []byte(secret), nil
 	})
-
 	if err != nil {
 		return nil, err
 	}

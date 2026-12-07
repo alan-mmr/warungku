@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"warungku/app/model"
@@ -15,11 +16,16 @@ import (
 
 type TransactionRepository interface {
 	CreateTransactionAtomic(ctx context.Context, t *model.Transaction, dueDate *string) error
+	PreviewTransaction(ctx context.Context, t *model.Transaction) (*model.TransactionPreviewResponse, error)
 	FindAll(ctx context.Context, businessID string, filter model.TransactionFilter) (*model.TransactionListResult, error)
 	FindByID(ctx context.Context, businessID, id string) (*model.Transaction, error)
 	GetReceipt(ctx context.Context, businessID, id string) (*model.TransactionReceipt, error)
 	FindPaymentsByTransactionID(ctx context.Context, businessID, transactionID string) ([]model.TransactionPayment, error)
 	VoidTransaction(ctx context.Context, businessID, id string, voidedBy string) error
+	OpenShift(ctx context.Context, businessID, cashierID string, openingCash float64, note string) (*model.CashierShift, error)
+	GetCurrentShift(ctx context.Context, businessID, cashierID string) (*model.CashierShift, error)
+	CloseShift(ctx context.Context, businessID, cashierID string, actualCash float64, note string) (*model.CashierShift, error)
+	FindShifts(ctx context.Context, businessID string, filter model.ShiftFilter) ([]model.CashierShift, error)
 }
 
 type transactionRepository struct {
@@ -28,6 +34,17 @@ type transactionRepository struct {
 
 func NewTransactionRepository(pool *pgxpool.Pool) TransactionRepository {
 	return &transactionRepository{pool: pool}
+}
+
+func roundMoney(val float64) float64 {
+	return math.Round(val*100) / 100
+}
+
+func resolveDiscountAmount(subtotal, discount, discountPercent float64) float64 {
+	if discountPercent > 0 {
+		return roundMoney(subtotal * (discountPercent / 100.0))
+	}
+	return roundMoney(discount)
 }
 
 func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *model.Transaction, dueDate *string) error {
@@ -43,6 +60,17 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 
 	now := time.Now()
 	t.InvoiceNo = fmt.Sprintf("INV-%s-%06d", now.Format("20060102-150405"), now.Nanosecond()/1000)
+
+	if t.CustomerID != nil && *t.CustomerID != "" {
+		var existingCustomerID string
+		err := tx.QueryRow(ctx, "SELECT id FROM customers WHERE id = $1 AND business_id = $2", *t.CustomerID, t.BusinessID).Scan(&existingCustomerID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: pelanggan tidak ditemukan pada bisnis ini", helper.ErrNotFound)
+			}
+			return err
+		}
+	}
 
 	type pendingStockMovement struct {
 		productID string
@@ -97,8 +125,8 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 		item.ProductName = pName
 		item.Price = pPrice
 		item.CostPrice = pCostPrice
-		item.Subtotal = pPrice * item.Qty
-		subtotal += item.Subtotal
+		item.Subtotal = roundMoney(pPrice * item.Qty)
+		subtotal = roundMoney(subtotal + item.Subtotal)
 
 		if trackStock {
 			stockDecrQuery := `UPDATE products SET stock = stock - $1, updated_at = NOW() WHERE id = $2 AND business_id = $3`
@@ -113,14 +141,19 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 		}
 	}
 
-	t.Subtotal = subtotal
-	t.Total = subtotal - t.Discount
+	t.Subtotal = roundMoney(subtotal)
+	t.Discount = resolveDiscountAmount(t.Subtotal, t.Discount, t.DiscountPercent)
+	if t.Discount > t.Subtotal {
+		t.Discount = t.Subtotal
+	}
+	t.Total = roundMoney(t.Subtotal - t.Discount)
 	if t.Total < 0 {
 		t.Total = 0
 	}
+	t.PaidAmount = roundMoney(t.PaidAmount)
 
 	if t.PaidAmount > t.Total {
-		t.ChangeAmount = t.PaidAmount - t.Total
+		t.ChangeAmount = roundMoney(t.PaidAmount - t.Total)
 	} else {
 		t.ChangeAmount = 0
 	}
@@ -196,7 +229,7 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 	}
 
 	if t.PaidAmount < t.Total {
-		remaining := t.Total - t.PaidAmount
+		remaining := roundMoney(t.Total - t.PaidAmount)
 		debtQuery := `
 			INSERT INTO debts (business_id, customer_id, transaction_id, amount, remaining, due_date, status, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, 'open', NOW())
@@ -212,6 +245,114 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 	}
 
 	return tx.Commit(ctx)
+}
+
+func (r *transactionRepository) PreviewTransaction(ctx context.Context, t *model.Transaction) (*model.TransactionPreviewResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	items := make([]model.TransactionItem, 0, len(t.Items))
+	usedQtyByProduct := make(map[string]float64)
+	var subtotal float64
+
+	for _, rawItem := range t.Items {
+		if rawItem.ProductID == nil || *rawItem.ProductID == "" {
+			return nil, fmt.Errorf("%w: product_id wajib diisi", helper.ErrBadRequest)
+		}
+
+		var pName string
+		var pPrice, pCostPrice, pStock float64
+		var trackStock bool
+		prodQuery := `
+			SELECT name, price, cost_price, stock, track_stock
+			FROM products
+			WHERE id = $1 AND business_id = $2 AND is_active = true
+		`
+		err := r.pool.QueryRow(ctx, prodQuery, *rawItem.ProductID, t.BusinessID).
+			Scan(&pName, &pPrice, &pCostPrice, &pStock, &trackStock)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("%w: produk ID %s tidak ditemukan atau tidak aktif", helper.ErrNotFound, *rawItem.ProductID)
+			}
+			return nil, err
+		}
+
+		if rawItem.VariantID != nil && *rawItem.VariantID != "" {
+			var vName string
+			var vExtraPrice float64
+			vQuery := `SELECT name, extra_price FROM product_variants WHERE id = $1 AND product_id = $2 AND is_active = true`
+			err := r.pool.QueryRow(ctx, vQuery, *rawItem.VariantID, *rawItem.ProductID).Scan(&vName, &vExtraPrice)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil, fmt.Errorf("%w: varian produk ID %s tidak ditemukan atau tidak aktif", helper.ErrNotFound, *rawItem.VariantID)
+				}
+				return nil, err
+			}
+			pPrice += vExtraPrice
+			pName = fmt.Sprintf("%s (%s)", pName, vName)
+		}
+
+		requestedTotalQty := usedQtyByProduct[*rawItem.ProductID] + rawItem.Qty
+		if trackStock && pStock < requestedTotalQty {
+			return nil, fmt.Errorf("%w: produk '%s' sisa %v, diminta %v", helper.ErrOutOfStock, pName, pStock, requestedTotalQty)
+		}
+		usedQtyByProduct[*rawItem.ProductID] = requestedTotalQty
+
+		itemSubtotal := roundMoney(pPrice * rawItem.Qty)
+		subtotal = roundMoney(subtotal + itemSubtotal)
+		items = append(items, model.TransactionItem{
+			ProductID:   rawItem.ProductID,
+			VariantID:   rawItem.VariantID,
+			ProductName: pName,
+			Qty:         rawItem.Qty,
+			Price:       pPrice,
+			CostPrice:   pCostPrice,
+			Subtotal:    itemSubtotal,
+		})
+	}
+
+	discount := resolveDiscountAmount(subtotal, t.Discount, t.DiscountPercent)
+	if discount > subtotal {
+		discount = subtotal
+	}
+	total := roundMoney(subtotal - discount)
+	if total < 0 {
+		total = 0
+	}
+	paidAmount := roundMoney(t.PaidAmount)
+
+	var changeAmount, remainingDebt float64
+	var status string
+	if paidAmount >= total {
+		status = "paid"
+		changeAmount = roundMoney(paidAmount - total)
+	} else if paidAmount > 0 {
+		status = "partial"
+		remainingDebt = roundMoney(total - paidAmount)
+	} else {
+		status = "debt"
+		remainingDebt = total
+	}
+
+	payments := t.Payments
+	if payments == nil {
+		payments = []model.TransactionPayment{}
+	}
+
+	return &model.TransactionPreviewResponse{
+		Items:           items,
+		Subtotal:        subtotal,
+		Discount:        discount,
+		DiscountPercent: t.DiscountPercent,
+		Total:           total,
+		PaidAmount:      paidAmount,
+		ChangeAmount:    changeAmount,
+		RemainingDebt:   remainingDebt,
+		PaymentMethod:   t.PaymentMethod,
+		EstimatedStatus: status,
+		Payments:        payments,
+	}, nil
 }
 
 func (r *transactionRepository) FindAll(ctx context.Context, businessID string, filter model.TransactionFilter) (*model.TransactionListResult, error) {
@@ -622,21 +763,27 @@ func (r *transactionRepository) VoidTransaction(ctx context.Context, businessID,
 		return fmt.Errorf("%w: transaksi sudah dibatalkan sebelumnya", helper.ErrBadRequest)
 	}
 
-	itemQuery := `SELECT product_id, qty FROM transaction_items WHERE transaction_id = $1`
-	rows, err := tx.Query(ctx, itemQuery, id)
+	itemQuery := `
+		SELECT ti.product_id, ti.qty, COALESCE(p.track_stock, false)
+		FROM transaction_items ti
+		LEFT JOIN products p ON ti.product_id = p.id AND p.business_id = $2
+		WHERE ti.transaction_id = $1
+	`
+	rows, err := tx.Query(ctx, itemQuery, id, businessID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	type returnItem struct {
-		prodID *string
-		qty    float64
+		prodID     *string
+		qty        float64
+		trackStock bool
 	}
 	var toReturn []returnItem
 	for rows.Next() {
 		var ri returnItem
-		if err := rows.Scan(&ri.prodID, &ri.qty); err != nil {
+		if err := rows.Scan(&ri.prodID, &ri.qty, &ri.trackStock); err != nil {
 			return err
 		}
 		toReturn = append(toReturn, ri)
@@ -647,7 +794,7 @@ func (r *transactionRepository) VoidTransaction(ctx context.Context, businessID,
 	rows.Close()
 
 	for _, item := range toReturn {
-		if item.prodID != nil {
+		if item.prodID != nil && item.trackStock {
 			_, err = tx.Exec(ctx, "UPDATE products SET stock = stock + $1, updated_at = NOW() WHERE id = $2 AND business_id = $3", item.qty, *item.prodID, businessID)
 			if err != nil {
 				return err
@@ -676,4 +823,309 @@ func (r *transactionRepository) VoidTransaction(ctx context.Context, businessID,
 	}
 
 	return tx.Commit(ctx)
+}
+
+func (r *transactionRepository) computeShiftCashFlow(ctx context.Context, q DBTX, businessID, cashierID string, fromTime, toTime time.Time) (float64, float64, float64, float64, error) {
+	var cashSales float64
+	cashSalesQuery := `
+		SELECT COALESCE(SUM(amount), 0)
+		FROM (
+			SELECT tp.amount AS amount
+			FROM transaction_payments tp
+			JOIN transactions t ON tp.transaction_id = t.id
+			WHERE t.business_id = $1
+			  AND t.cashier_id = $2
+			  AND t.status != 'void'
+			  AND tp.method = 'cash'
+			  AND tp.paid_at >= $3
+			  AND tp.paid_at <= $4
+			UNION ALL
+			SELECT GREATEST(
+				t.paid_amount - COALESCE((
+					SELECT SUM(dp.amount)
+					FROM debt_payments dp
+					JOIN debts d ON dp.debt_id = d.id
+					WHERE d.transaction_id = t.id
+				), 0),
+				0
+			) AS amount
+			FROM transactions t
+			WHERE t.business_id = $1
+			  AND t.cashier_id = $2
+			  AND t.status != 'void'
+			  AND t.payment_method = 'cash'
+			  AND t.paid_amount > 0
+			  AND t.created_at >= $3
+			  AND t.created_at <= $4
+			  AND NOT EXISTS (SELECT 1 FROM transaction_payments tp WHERE tp.transaction_id = t.id)
+		) cash_tx_in
+	`
+	if err := q.QueryRow(ctx, cashSalesQuery, businessID, cashierID, fromTime, toTime).Scan(&cashSales); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	var cashDebtCollected float64
+	debtQuery := `
+		SELECT COALESCE(SUM(dp.amount), 0)
+		FROM debt_payments dp
+		JOIN debts d ON dp.debt_id = d.id
+		WHERE d.business_id = $1
+		  AND dp.received_by = $2
+		  AND d.status != 'cancelled'
+		  AND dp.method = 'cash'
+		  AND dp.paid_at >= $3
+		  AND dp.paid_at <= $4
+	`
+	if err := q.QueryRow(ctx, debtQuery, businessID, cashierID, fromTime, toTime).Scan(&cashDebtCollected); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	var totalChange float64
+	changeQuery := `
+		SELECT COALESCE(SUM(GREATEST(paid_amount - total, 0)), 0)
+		FROM transactions
+		WHERE business_id = $1
+		  AND cashier_id = $2
+		  AND status != 'void'
+		  AND created_at >= $3
+		  AND created_at <= $4
+	`
+	if err := q.QueryRow(ctx, changeQuery, businessID, cashierID, fromTime, toTime).Scan(&totalChange); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	var totalExpenses float64
+	expQuery := `
+		SELECT COALESCE(SUM(amount), 0)
+		FROM expenses
+		WHERE business_id = $1
+		  AND created_by = $2
+		  AND spent_at >= $3
+		  AND spent_at <= $4
+	`
+	if err := q.QueryRow(ctx, expQuery, businessID, cashierID, fromTime, toTime).Scan(&totalExpenses); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	return cashSales, cashDebtCollected, totalChange, totalExpenses, nil
+}
+
+func (r *transactionRepository) OpenShift(ctx context.Context, businessID, cashierID string, openingCash float64, note string) (*model.CashierShift, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var openID string
+	err = tx.QueryRow(ctx, "SELECT id FROM cashier_shifts WHERE business_id = $1 AND cashier_id = $2 AND status = 'open' LIMIT 1 FOR UPDATE", businessID, cashierID).Scan(&openID)
+	if err == nil && openID != "" {
+		return nil, fmt.Errorf("%w: kasir masih memiliki shift aktif yang belum ditutup", helper.ErrConflict)
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	shift := model.CashierShift{
+		BusinessID:   businessID,
+		CashierID:    cashierID,
+		OpeningCash:  openingCash,
+		ExpectedCash: openingCash,
+		Status:       "open",
+		Note:         note,
+	}
+
+	insertQuery := `
+		INSERT INTO cashier_shifts (business_id, cashier_id, opening_cash, expected_cash, status, note, opened_at)
+		VALUES ($1, $2, $3, $3, 'open', NULLIF($4, ''), NOW())
+		RETURNING id, opened_at
+	`
+	if err := tx.QueryRow(ctx, insertQuery, businessID, cashierID, openingCash, note).Scan(&shift.ID, &shift.OpenedAt); err != nil {
+		return nil, err
+	}
+
+	var cashierName string
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(name, '') FROM users WHERE id = $1", cashierID).Scan(&cashierName); err == nil {
+		shift.CashierName = cashierName
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	return &shift, nil
+}
+
+func (r *transactionRepository) GetCurrentShift(ctx context.Context, businessID, cashierID string) (*model.CashierShift, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT s.id, s.business_id, s.cashier_id, COALESCE(u.name, ''), s.opening_cash, s.expected_cash, s.actual_cash, s.cash_difference, s.status, COALESCE(s.note, ''), s.opened_at, s.closed_at
+		FROM cashier_shifts s
+		LEFT JOIN users u ON s.cashier_id = u.id
+		WHERE s.business_id = $1 AND s.cashier_id = $2 AND s.status = 'open'
+		ORDER BY s.opened_at DESC
+		LIMIT 1
+	`
+	var shift model.CashierShift
+	err := r.pool.QueryRow(ctx, query, businessID, cashierID).Scan(
+		&shift.ID, &shift.BusinessID, &shift.CashierID, &shift.CashierName,
+		&shift.OpeningCash, &shift.ExpectedCash, &shift.ActualCash, &shift.CashDifference,
+		&shift.Status, &shift.Note, &shift.OpenedAt, &shift.ClosedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, helper.ErrNotFound
+		}
+		return nil, err
+	}
+
+	cashSales, cashDebt, changeGiven, expenses, err := r.computeShiftCashFlow(ctx, r.pool, businessID, cashierID, shift.OpenedAt, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	shift.CashSalesIn = cashSales
+	shift.CashDebtCollected = cashDebt
+	shift.TotalChangeGiven = changeGiven
+	shift.TotalExpenses = expenses
+	shift.ExpectedCash = shift.OpeningCash + cashSales + cashDebt - changeGiven - expenses
+
+	return &shift, nil
+}
+
+func (r *transactionRepository) CloseShift(ctx context.Context, businessID, cashierID string, actualCash float64, note string) (*model.CashierShift, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	query := `
+		SELECT s.id, s.business_id, s.cashier_id, COALESCE(u.name, ''), s.opening_cash, COALESCE(s.note, ''), s.opened_at
+		FROM cashier_shifts s
+		LEFT JOIN users u ON s.cashier_id = u.id
+		WHERE s.business_id = $1 AND s.cashier_id = $2 AND s.status = 'open'
+		ORDER BY s.opened_at DESC
+		LIMIT 1
+		FOR UPDATE OF s
+	`
+	var shift model.CashierShift
+	err = tx.QueryRow(ctx, query, businessID, cashierID).Scan(
+		&shift.ID, &shift.BusinessID, &shift.CashierID, &shift.CashierName,
+		&shift.OpeningCash, &shift.Note, &shift.OpenedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("%w: tidak ada shift kasir yang sedang aktif", helper.ErrNotFound)
+		}
+		return nil, err
+	}
+
+	now := time.Now()
+	cashSales, cashDebt, changeGiven, expenses, err := r.computeShiftCashFlow(ctx, tx, businessID, cashierID, shift.OpenedAt, now)
+	if err != nil {
+		return nil, err
+	}
+
+	expectedCash := shift.OpeningCash + cashSales + cashDebt - changeGiven - expenses
+	diff := actualCash - expectedCash
+	finalNote := shift.Note
+	if note != "" {
+		if finalNote != "" {
+			finalNote = finalNote + " | " + note
+		} else {
+			finalNote = note
+		}
+	}
+
+	updateQuery := `
+		UPDATE cashier_shifts
+		SET expected_cash = $1, actual_cash = $2, cash_difference = $3, status = 'closed', note = NULLIF($4, ''), closed_at = $5
+		WHERE id = $6 AND business_id = $7
+	`
+	if _, err := tx.Exec(ctx, updateQuery, expectedCash, actualCash, diff, finalNote, now, shift.ID, businessID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	shift.CashSalesIn = cashSales
+	shift.CashDebtCollected = cashDebt
+	shift.TotalChangeGiven = changeGiven
+	shift.TotalExpenses = expenses
+	shift.ExpectedCash = expectedCash
+	shift.ActualCash = &actualCash
+	shift.CashDifference = &diff
+	shift.Status = "closed"
+	shift.Note = finalNote
+	shift.ClosedAt = &now
+
+	return &shift, nil
+}
+
+func (r *transactionRepository) FindShifts(ctx context.Context, businessID string, filter model.ShiftFilter) ([]model.CashierShift, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT s.id, s.business_id, s.cashier_id, COALESCE(u.name, ''), s.opening_cash, s.expected_cash, s.actual_cash, s.cash_difference, s.status, COALESCE(s.note, ''), s.opened_at, s.closed_at
+		FROM cashier_shifts s
+		LEFT JOIN users u ON s.cashier_id = u.id
+		WHERE s.business_id = $1
+	`
+	args := []any{businessID}
+	argIdx := 2
+
+	if filter.Status != "" {
+		query += fmt.Sprintf(" AND s.status = $%d", argIdx)
+		args = append(args, filter.Status)
+		argIdx++
+	}
+	if filter.CashierID != "" {
+		query += fmt.Sprintf(" AND s.cashier_id = $%d", argIdx)
+		args = append(args, filter.CashierID)
+		argIdx++
+	}
+	query += " ORDER BY s.opened_at DESC LIMIT 100"
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var shifts []model.CashierShift
+	for rows.Next() {
+		var s model.CashierShift
+		if err := rows.Scan(
+			&s.ID, &s.BusinessID, &s.CashierID, &s.CashierName,
+			&s.OpeningCash, &s.ExpectedCash, &s.ActualCash, &s.CashDifference,
+			&s.Status, &s.Note, &s.OpenedAt, &s.ClosedAt,
+		); err != nil {
+			return nil, err
+		}
+		shifts = append(shifts, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if shifts == nil {
+		shifts = []model.CashierShift{}
+	}
+
+	return shifts, nil
 }
