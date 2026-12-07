@@ -25,6 +25,10 @@ func NewBusinessRepository(pool *pgxpool.Pool) BusinessRepository {
 }
 
 func (r *businessRepository) FindByID(ctx context.Context, id string) (*model.Business, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
 		SELECT id, owner_id, name, business_type, COALESCE(address, ''), COALESCE(phone, ''), is_active, created_at, updated_at
 		FROM businesses
@@ -44,6 +48,10 @@ func (r *businessRepository) FindByID(ctx context.Context, id string) (*model.Bu
 }
 
 func (r *businessRepository) Update(ctx context.Context, b *model.Business) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	query := `
 		UPDATE businesses
 		SET name = $1, business_type = $2, address = $3, phone = $4, updated_at = NOW()

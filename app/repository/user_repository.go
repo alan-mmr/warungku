@@ -9,6 +9,7 @@ import (
 	"warungku/helper"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -30,7 +31,16 @@ func NewUserRepository(pool *pgxpool.Pool) UserRepository {
 	return &userRepository{pool: pool}
 }
 
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
 func (r *userRepository) CreateUserWithBusiness(ctx context.Context, u *model.User, b *model.Business) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -39,7 +49,6 @@ func (r *userRepository) CreateUserWithBusiness(ctx context.Context, u *model.Us
 
 	now := time.Now()
 
-	// 1. Insert user first with business_id null
 	userQuery := `
 		INSERT INTO users (name, email, password_hash, role, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -48,10 +57,12 @@ func (r *userRepository) CreateUserWithBusiness(ctx context.Context, u *model.Us
 	err = tx.QueryRow(ctx, userQuery, u.Name, u.Email, u.PasswordHash, u.Role, true, now, now).
 		Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return helper.ErrConflict
+		}
 		return err
 	}
 
-	// 2. Insert business with owner_id = user.id
 	b.OwnerID = u.ID
 	bizQuery := `
 		INSERT INTO businesses (owner_id, name, business_type, address, phone, is_active, created_at, updated_at)
@@ -64,7 +75,6 @@ func (r *userRepository) CreateUserWithBusiness(ctx context.Context, u *model.Us
 		return err
 	}
 
-	// 3. Update user.business_id = business.id
 	u.BusinessID = &b.ID
 	updateUserQuery := `UPDATE users SET business_id = $1 WHERE id = $2`
 	_, err = tx.Exec(ctx, updateUserQuery, b.ID, u.ID)
@@ -76,6 +86,10 @@ func (r *userRepository) CreateUserWithBusiness(ctx context.Context, u *model.Us
 }
 
 func (r *userRepository) FindByEmail(ctx context.Context, email string) (*model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
 		SELECT id, business_id, name, email, password_hash, role, is_active, created_at, updated_at
 		FROM users
@@ -96,6 +110,10 @@ func (r *userRepository) FindByEmail(ctx context.Context, email string) (*model.
 }
 
 func (r *userRepository) FindByID(ctx context.Context, id string) (*model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
 		SELECT id, business_id, name, email, password_hash, role, is_active, created_at, updated_at
 		FROM users
@@ -116,6 +134,10 @@ func (r *userRepository) FindByID(ctx context.Context, id string) (*model.User, 
 }
 
 func (r *userRepository) UpdatePassword(ctx context.Context, id, passwordHash string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	query := `UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2`
 	tag, err := r.pool.Exec(ctx, query, passwordHash, id)
 	if err != nil {
@@ -128,16 +150,31 @@ func (r *userRepository) UpdatePassword(ctx context.Context, id, passwordHash st
 }
 
 func (r *userRepository) CreateEmployee(ctx context.Context, u *model.User) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	query := `
 		INSERT INTO users (business_id, name, email, password_hash, role, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, 'cashier', true, NOW(), NOW())
 		RETURNING id, role, is_active, created_at, updated_at
 	`
-	return r.pool.QueryRow(ctx, query, u.BusinessID, u.Name, u.Email, u.PasswordHash).
+	err := r.pool.QueryRow(ctx, query, u.BusinessID, u.Name, u.Email, u.PasswordHash).
 		Scan(&u.ID, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return helper.ErrConflict
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *userRepository) FindEmployeesByBusiness(ctx context.Context, businessID string) ([]model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
 		SELECT id, business_id, name, email, role, is_active, created_at, updated_at
 		FROM users
@@ -158,11 +195,18 @@ func (r *userRepository) FindEmployeesByBusiness(ctx context.Context, businessID
 		}
 		employees = append(employees, u)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	return employees, nil
 }
 
 func (r *userRepository) UpdateEmployeeStatus(ctx context.Context, businessID, id string, isActive bool) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	query := `
 		UPDATE users
 		SET is_active = $1, updated_at = NOW()
