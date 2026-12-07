@@ -8,7 +8,7 @@ type User struct {
 	Name         string    `json:"name"`
 	Email        string    `json:"email"`
 	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"` // 'admin', 'owner', 'cashier'
+	Role         string    `json:"role"`
 	IsActive     bool      `json:"is_active"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -39,10 +39,24 @@ type ChangePasswordRequest struct {
 	NewPassword string `json:"new_password"`
 }
 
+type UpdateProfileRequest struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
 type CreateEmployeeRequest struct {
 	Name     string `json:"name"`
 	Email    string `json:"email"`
 	Password string `json:"password"`
+}
+
+type UpdateEmployeeRequest struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+type ResetEmployeePasswordRequest struct {
+	NewPassword string `json:"new_password"`
 }
 
 type UpdateEmployeeStatusRequest struct {
