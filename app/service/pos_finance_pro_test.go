@@ -1138,6 +1138,9 @@ func TestPOSFinanceProEndpoints(t *testing.T) {
 		service.NewDebtService(debtRepo),
 		service.NewExpenseService(expenseRepo),
 		service.NewReportService(reportRepo),
+		nil,
+		nil,
+		nil,
 	)
 
 	ownerToken, err := helper.GenerateAccessToken(helper.JWTPayload{
