@@ -2,6 +2,10 @@ package main
 
 import (
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"warungku/app/repository"
 	"warungku/app/service"
@@ -15,10 +19,8 @@ import (
 )
 
 func main() {
-	// 1. Load Configurations
 	cfg := config.LoadConfig()
 
-	// 2. Initialize Database Pool (PostgreSQL)
 	dbPool, err := config.NewDatabasePool(cfg.DatabaseURL)
 	if err != nil {
 		log.Printf("[WARN] Database connection failed: %v", err)
@@ -28,7 +30,6 @@ func main() {
 		log.Println("[OK] Database connection pool established successfully.")
 	}
 
-	// 3. Initialize Repositories
 	userRepo := repository.NewUserRepository(dbPool)
 	businessRepo := repository.NewBusinessRepository(dbPool)
 	categoryRepo := repository.NewCategoryRepository(dbPool)
@@ -42,8 +43,8 @@ func main() {
 	supplierRepo := repository.NewSupplierRepository(dbPool)
 	stockPurchaseRepo := repository.NewStockPurchaseRepository(dbPool)
 	stockOpnameRepo := repository.NewStockOpnameRepository(dbPool)
+	adminRepo := repository.NewAdminRepository(dbPool)
 
-	// 4. Initialize Services
 	authService := service.NewAuthService(userRepo, cfg.JWTSecret, cfg.JWTAccessExpMinutes)
 	businessService := service.NewBusinessService(businessRepo)
 	employeeService := service.NewEmployeeService(userRepo)
@@ -58,17 +59,19 @@ func main() {
 	supplierService := service.NewSupplierService(supplierRepo)
 	stockPurchaseService := service.NewStockPurchaseService(stockPurchaseRepo, supplierRepo, stockRepo)
 	stockOpnameService := service.NewStockOpnameService(stockOpnameRepo, stockRepo)
+	adminService := service.NewAdminService(adminRepo)
 
-	// 5. Initialize Fiber App & Middleware
 	app := fiber.New(fiber.Config{
-		AppName: cfg.AppName,
+		AppName:      cfg.AppName,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	})
 
 	app.Use(logger.New())
 	app.Use(recover.New())
 	app.Use(cors.New())
 
-	// 6. Setup Routes
 	route.SetupRoutes(
 		app,
 		cfg,
@@ -86,9 +89,20 @@ func main() {
 		supplierService,
 		stockPurchaseService,
 		stockOpnameService,
+		adminService,
 	)
 
-	// 7. Start Server
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		<-quit
+		log.Println("[INFO] Shutting down server gracefully...")
+		if err := app.ShutdownWithTimeout(10 * time.Second); err != nil {
+			log.Printf("[WARN] Graceful shutdown error: %v", err)
+		}
+	}()
+
 	log.Printf("[READY] %s backend running on port :%s\n", cfg.AppName, cfg.AppPort)
 	if err := app.Listen(":" + cfg.AppPort); err != nil {
 		log.Fatalf("[FATAL] Server failed to start: %v", err)
