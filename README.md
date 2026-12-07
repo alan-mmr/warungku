@@ -61,8 +61,9 @@ warungku/
 │   └── web_response.go
 ├── middleware/            # Auth Guard, Role Guard, Business Scope
 │   └── auth_middleware.go
-├── migrations/            # SQL DDL Database
+│   ├── migrations/            # SQL DDL Database
 │   ├── 001_init_schema.sql
+│   ├── 002_pos_finance_pro.sql
 │   └── 003_inventory_pro.sql
 ├── route/                 # Router Setup
 │   ├── route.go
@@ -131,11 +132,12 @@ erDiagram
    ```bash
    psql -U postgres -c "CREATE DATABASE warungku_db;"
    ```
-   Eksekusi migrasi skema tabel:
+   Eksekusi migrasi skema tabel secara berurutan:
    ```bash
    psql -U postgres -d warungku_db -f migrations/001_init_schema.sql
+   psql -U postgres -d warungku_db -f migrations/002_pos_finance_pro.sql
+   psql -U postgres -d warungku_db -f migrations/003_inventory_pro.sql
    ```
-   Migrasi baru: jalankan migrations/003_inventory_pro.sql setelah 001 dan 002.
 
 3. **Konfigurasi Environment:**
    Salin file template `.env.example` menjadi `.env`:
@@ -152,19 +154,94 @@ erDiagram
 
 ---
 
-## Inventory Pro Endpoints (Aditya)
+## Auth, Business & Employee Endpoints (Alan)
 
 | Method | Path | Role | Deskripsi |
 |---|---|---|---|
-| GET | `/api/v1/owner/suppliers` | owner | List supplier |
+| POST | `/api/v1/auth/register` | public | Registrasi akun owner & usaha baru |
+| POST | `/api/v1/auth/login` | public | Login JWT (cek akun & usaha aktif) |
+| GET | `/api/v1/auth/me` | authenticated | Lihat profil akun aktif |
+| PUT | `/api/v1/auth/me` | authenticated | Update nama & email profil sendiri |
+| POST | `/api/v1/auth/refresh` | authenticated | Perbarui token JWT sebelum kedaluwarsa |
+| PUT | `/api/v1/auth/password` | authenticated | Ubah password akun |
+| GET | `/api/v1/pos/business` | owner, cashier | Lihat profil usaha |
+| PUT | `/api/v1/owner/business` | owner | Update profil usaha |
+| GET | `/api/v1/owner/employees` | owner | Daftar kasir usaha |
+| POST | `/api/v1/owner/employees` | owner | Tambah kasir baru |
+| GET | `/api/v1/owner/employees/:id` | owner | Detail kasir |
+| PUT | `/api/v1/owner/employees/:id` | owner | Update nama & email kasir |
+| PATCH | `/api/v1/owner/employees/:id/reset-password` | owner | Reset password kasir |
+| PATCH | `/api/v1/owner/employees/:id/status` | owner | Aktivasi / deaktivasi kasir |
+
+## Inventory & Catalog Pro Endpoints (Aditya)
+
+| Method | Path | Role | Deskripsi |
+|---|---|---|---|
+| GET | `/api/v1/pos/categories` | owner, cashier | List & cari kategori (`?search=`) |
+| GET | `/api/v1/pos/products` | owner, cashier | List produk (`?category_id=`, `?search=`, `?low_stock=true`) |
+| POST | `/api/v1/owner/products/:id/variants` | owner | Tambah varian produk |
+| PUT | `/api/v1/owner/products/:id/variants/:variant_id` | owner | Update varian produk |
+| DELETE | `/api/v1/owner/products/:id/variants/:variant_id` | owner | Nonaktifkan varian produk |
+| POST | `/api/v1/owner/stock/in` | owner | Catat stok masuk manual |
+| POST | `/api/v1/owner/stock/out` | owner | Catat stok keluar manual |
+| POST | `/api/v1/owner/stock/adjust` | owner | Penyesuaian stok manual |
+| GET | `/api/v1/owner/stock/movements` | owner | Riwayat mutasi stok (`?product_id=`, `?type=`, `?start_date=`, `?end_date=`) |
+| GET | `/api/v1/owner/suppliers` | owner | List & cari supplier (`?search=`) |
 | POST | `/api/v1/owner/suppliers` | owner | Tambah supplier |
 | GET | `/api/v1/owner/suppliers/:id` | owner | Detail supplier |
+| GET | `/api/v1/owner/suppliers/:id/summary` | owner | Ringkasan pembelian per supplier |
 | PUT | `/api/v1/owner/suppliers/:id` | owner | Update supplier |
 | DELETE | `/api/v1/owner/suppliers/:id` | owner | Hapus supplier |
-| POST | `/api/v1/owner/stock/purchases` | owner | Catat stok masuk dari supplier |
-| GET | `/api/v1/owner/stock/purchases` | owner | Riwayat stok masuk |
+| POST | `/api/v1/owner/stock/purchases` | owner | Catat stok masuk dari supplier (+ update harga modal) |
+| GET | `/api/v1/owner/stock/purchases` | owner | Riwayat stok masuk (`?supplier_id=`, `?product_id=`) |
+| GET | `/api/v1/owner/stock/purchases/:id` | owner | Detail pembelian stok |
 | POST | `/api/v1/owner/stock/opname` | owner | Catat stock opname (audit selisih) |
-| GET | `/api/v1/owner/stock/opnames` | owner | Riwayat stock opname |
+| GET | `/api/v1/owner/stock/opnames` | owner | Riwayat stock opname (`?product_id=`, `?reason=`) |
+| GET | `/api/v1/owner/stock/opnames/:id` | owner | Detail stock opname |
+| GET | `/api/v1/owner/stock/opnames/summary` | owner | Ringkasan audit selisih & estimasi kerugian opname |
+
+## POS & Financial Intelligence Pro Endpoints (Rafi Hariman)
+
+| Method | Path | Role | Deskripsi |
+|---|---|---|---|
+| POST | `/api/v1/pos/transactions/preview` | owner, cashier | Simulasi checkout & validasi stok tanpa menyimpan |
+| POST | `/api/v1/pos/transactions` | owner, cashier | Checkout kasir (single / split payment, diskon persen/nominal, kasbon) |
+| GET | `/api/v1/pos/transactions` | owner, cashier | Riwayat transaksi (search, rentang tanggal, filter, pagination) |
+| GET | `/api/v1/pos/transactions/:id/receipt` | owner, cashier | Format struk / nota digital |
+| GET | `/api/v1/pos/transactions/:id/payments` | owner, cashier | Rincian split payment transaksi |
+| POST | `/api/v1/pos/shifts/open` | owner, cashier | Buka shift kasir & modal awal laci |
+| GET | `/api/v1/pos/shifts/current` | owner, cashier | Cek shift aktif & kalkulasi live kas laci |
+| POST | `/api/v1/pos/shifts/close` | owner, cashier | Tutup shift kasir & rekonsiliasi selisih kas |
+| GET | `/api/v1/pos/shifts` | owner, cashier | Riwayat shift kasir |
+| GET | `/api/v1/pos/debts/summary` | owner, cashier | Ringkasan piutang & pengingat jatuh tempo dekat |
+| GET | `/api/v1/pos/debts/overdue` | owner, cashier | Filter piutang lewat jatuh tempo |
+| GET | `/api/v1/pos/debts/:id/reminder` | owner, cashier | Template pesan tagih kasbon & link WhatsApp |
+| PATCH | `/api/v1/pos/debts/:id/due-date` | owner, cashier | Atur / ubah tanggal jatuh tempo kasbon |
+| GET | `/api/v1/pos/customers/:id/summary` | owner, cashier | Customer 360 (riwayat belanja & piutang pelanggan) |
+| DELETE | `/api/v1/owner/customers/:id` | owner | Hapus pelanggan (aman terhadap piutang aktif) |
+| GET | `/api/v1/owner/expenses/summary` | owner | Ringkasan pengeluaran & persentase per kategori |
+| GET | `/api/v1/pos/reports/cashier-summary` | owner, cashier | Rekap kas harian per metode pembayaran |
+| GET | `/api/v1/owner/reports/dashboard` | owner | Dashboard eksekutif ringkas 1 panggilan |
+| GET | `/api/v1/owner/reports/financial` | owner | Laporan keuangan dinamis JSON + breakdown pengeluaran & tren harian |
+| GET | `/api/v1/owner/reports/debt-aging` | owner | Analisis umur piutang (aging) & top debtors |
+| GET | `/api/v1/owner/reports/cashier-performance` | owner | Analisis performa per kasir |
+| GET | `/api/v1/owner/reports/payment-methods` | owner | Analitik distribusi metode pembayaran |
+| GET | `/api/v1/owner/reports/inventory-valuation` | owner | Valuasi aset gudang & estimasi kerugian opname |
+| GET | `/api/v1/owner/reports/export/csv` | owner | Ekspor laporan laba rugi & transaksi ke CSV |
+| GET | `/api/v1/owner/reports/export/debts-csv` | owner | Ekspor laporan piutang / overdue ke CSV |
+| GET | `/api/v1/owner/reports/export/expenses-csv` | owner | Ekspor laporan pengeluaran operasional ke CSV |
+| GET | `/api/v1/owner/reports/export/inventory-csv` | owner | Ekspor laporan katalog & valuasi stok ke CSV |
+| GET | `/api/v1/owner/reports/export/purchases-csv` | owner | Ekspor laporan pembelian / restock supplier ke CSV |
+
+## Admin Platform Endpoints
+
+| Method | Path | Role | Deskripsi |
+|---|---|---|---|
+| GET | `/api/v1/admin/overview` | admin | Statistik agregat platform seluruh bisnis & transaksi |
+| GET | `/api/v1/admin/businesses` | admin | Daftar seluruh bisnis (`?active=`, `?search=`) |
+| PATCH | `/api/v1/admin/businesses/:id/status` | admin | Aktivasi / deaktivasi bisnis |
+| GET | `/api/v1/admin/users` | admin | Daftar akun owner & kasir (`?role=`, `?active=`, `?search=`) |
+| PATCH | `/api/v1/admin/users/:id/status` | admin | Aktivasi / deaktivasi akun pengguna |
 
 ---
 
