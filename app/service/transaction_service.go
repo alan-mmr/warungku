@@ -17,11 +17,16 @@ import (
 
 type TransactionService interface {
 	Create(c *fiber.Ctx) error
+	Preview(c *fiber.Ctx) error
 	FindAll(c *fiber.Ctx) error
 	FindByID(c *fiber.Ctx) error
 	GetReceipt(c *fiber.Ctx) error
 	GetPayments(c *fiber.Ctx) error
 	Void(c *fiber.Ctx) error
+	OpenShift(c *fiber.Ctx) error
+	GetCurrentShift(c *fiber.Ctx) error
+	CloseShift(c *fiber.Ctx) error
+	FindShifts(c *fiber.Ctx) error
 }
 
 type transactionService struct {
@@ -43,6 +48,12 @@ func isValidTransactionPaymentMethod(method string) bool {
 func NormalizeAndValidateTransactionPayments(req model.CreateTransactionRequest) (string, float64, []model.TransactionPayment, error) {
 	if math.IsNaN(req.Discount) || math.IsInf(req.Discount, 0) || req.Discount < 0 {
 		return "", 0, nil, fmt.Errorf("%w: diskon tidak boleh bernilai negatif", helper.ErrBadRequest)
+	}
+	if math.IsNaN(req.DiscountPercent) || math.IsInf(req.DiscountPercent, 0) || req.DiscountPercent < 0 || req.DiscountPercent > 100 {
+		return "", 0, nil, fmt.Errorf("%w: discount_percent harus antara 0 sampai 100", helper.ErrBadRequest)
+	}
+	if req.Discount > 0 && req.DiscountPercent > 0 {
+		return "", 0, nil, fmt.Errorf("%w: pilih salah satu antara discount nominal atau discount_percent", helper.ErrBadRequest)
 	}
 	if math.IsNaN(req.PaidAmount) || math.IsInf(req.PaidAmount, 0) || req.PaidAmount < 0 {
 		return "", 0, nil, fmt.Errorf("%w: nominal pembayaran tidak boleh bernilai negatif", helper.ErrBadRequest)
@@ -187,33 +198,19 @@ func ParseTransactionFilter(status, dateQuery, startDate, endDate, paymentMethod
 	return filter, nil
 }
 
-func (s *transactionService) Create(c *fiber.Ctx) error {
-	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
-	if !ok || businessID == "" {
-		return helper.TranslateError(c, helper.ErrForbidden)
-	}
-	userID, ok := c.Locals(middleware.CtxUserID).(string)
-	if !ok || userID == "" {
-		return helper.TranslateError(c, helper.ErrUnauthorized)
-	}
-
-	var req model.CreateTransactionRequest
-	if err := c.BodyParser(&req); err != nil {
-		return helper.TranslateError(c, helper.ErrBadRequest)
-	}
-
+func buildTransactionFromRequest(businessID, userID string, req model.CreateTransactionRequest) (model.Transaction, *string, error) {
 	if len(req.Items) == 0 {
-		return helper.TranslateError(c, fmt.Errorf("%w: daftar item transaksi tidak boleh kosong", helper.ErrBadRequest))
+		return model.Transaction{}, nil, fmt.Errorf("%w: daftar item transaksi tidak boleh kosong", helper.ErrBadRequest)
 	}
 
 	paymentMethod, paidAmount, payments, err := NormalizeAndValidateTransactionPayments(req)
 	if err != nil {
-		return helper.TranslateError(c, err)
+		return model.Transaction{}, nil, err
 	}
 
 	dueDate, err := ValidateOptionalDate(req.DueDate)
 	if err != nil {
-		return helper.TranslateError(c, err)
+		return model.Transaction{}, nil, err
 	}
 
 	var customerID *string
@@ -227,10 +224,10 @@ func (s *transactionService) Create(c *fiber.Ctx) error {
 	items := make([]model.TransactionItem, 0, len(req.Items))
 	for _, it := range req.Items {
 		if it.ProductID == nil || strings.TrimSpace(*it.ProductID) == "" {
-			return helper.TranslateError(c, fmt.Errorf("%w: product_id wajib diisi pada setiap item", helper.ErrBadRequest))
+			return model.Transaction{}, nil, fmt.Errorf("%w: product_id wajib diisi pada setiap item", helper.ErrBadRequest)
 		}
 		if math.IsNaN(it.Qty) || math.IsInf(it.Qty, 0) || it.Qty <= 0 {
-			return helper.TranslateError(c, fmt.Errorf("%w: kuantitas item harus lebih dari 0", helper.ErrBadRequest))
+			return model.Transaction{}, nil, fmt.Errorf("%w: kuantitas item harus lebih dari 0", helper.ErrBadRequest)
 		}
 		pid := strings.TrimSpace(*it.ProductID)
 		var vid *string
@@ -248,15 +245,39 @@ func (s *transactionService) Create(c *fiber.Ctx) error {
 	}
 
 	tx := model.Transaction{
-		BusinessID:    businessID,
-		CashierID:     &userID,
-		CustomerID:    customerID,
-		Discount:      req.Discount,
-		PaidAmount:    paidAmount,
-		PaymentMethod: paymentMethod,
-		Note:          strings.TrimSpace(req.Note),
-		Items:         items,
-		Payments:      payments,
+		BusinessID:      businessID,
+		CashierID:       &userID,
+		CustomerID:      customerID,
+		Discount:        req.Discount,
+		DiscountPercent: req.DiscountPercent,
+		PaidAmount:      paidAmount,
+		PaymentMethod:   paymentMethod,
+		Note:            strings.TrimSpace(req.Note),
+		Items:           items,
+		Payments:        payments,
+	}
+
+	return tx, dueDate, nil
+}
+
+func (s *transactionService) Create(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.CreateTransactionRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	tx, dueDate, err := buildTransactionFromRequest(businessID, userID, req)
+	if err != nil {
+		return helper.TranslateError(c, err)
 	}
 
 	if err := s.txRepo.CreateTransactionAtomic(c.Context(), &tx, dueDate); err != nil {
@@ -264,6 +285,34 @@ func (s *transactionService) Create(c *fiber.Ctx) error {
 	}
 
 	return c.Status(fiber.StatusCreated).JSON(helper.CreatedResponse(tx))
+}
+
+func (s *transactionService) Preview(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.CreateTransactionRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	tx, _, err := buildTransactionFromRequest(businessID, userID, req)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	preview, err := s.txRepo.PreviewTransaction(c.Context(), &tx)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(preview))
 }
 
 func (s *transactionService) FindAll(c *fiber.Ctx) error {
@@ -409,4 +458,104 @@ func (s *transactionService) Void(c *fiber.Ctx) error {
 		"message": "transaksi berhasil dibatalkan dan stok dikembalikan",
 		"id":      id,
 	}))
+}
+
+func (s *transactionService) OpenShift(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.OpenShiftRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	if math.IsNaN(req.OpeningCash) || math.IsInf(req.OpeningCash, 0) || req.OpeningCash < 0 {
+		return helper.TranslateError(c, fmt.Errorf("%w: opening_cash tidak boleh bernilai negatif", helper.ErrBadRequest))
+	}
+
+	shift, err := s.txRepo.OpenShift(c.Context(), businessID, userID, req.OpeningCash, strings.TrimSpace(req.Note))
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(helper.CreatedResponse(shift))
+}
+
+func (s *transactionService) GetCurrentShift(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	shift, err := s.txRepo.GetCurrentShift(c.Context(), businessID, userID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(shift))
+}
+
+func (s *transactionService) CloseShift(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.CloseShiftRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	if math.IsNaN(req.ActualCash) || math.IsInf(req.ActualCash, 0) || req.ActualCash < 0 {
+		return helper.TranslateError(c, fmt.Errorf("%w: actual_cash tidak boleh bernilai negatif", helper.ErrBadRequest))
+	}
+
+	shift, err := s.txRepo.CloseShift(c.Context(), businessID, userID, req.ActualCash, strings.TrimSpace(req.Note))
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(shift))
+}
+
+func (s *transactionService) FindShifts(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if status != "" && status != "open" && status != "closed" {
+		return helper.TranslateError(c, fmt.Errorf("%w: status shift harus open atau closed", helper.ErrBadRequest))
+	}
+
+	filter := model.ShiftFilter{
+		Status:    status,
+		CashierID: strings.TrimSpace(c.Query("cashier_id")),
+	}
+
+	shifts, err := s.txRepo.FindShifts(c.Context(), businessID, filter)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	if shifts == nil {
+		shifts = []model.CashierShift{}
+	}
+
+	return c.JSON(helper.SuccessResponse(shifts))
 }
