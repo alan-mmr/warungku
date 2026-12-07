@@ -22,6 +22,9 @@ func SetupRoutes(
 	debtService service.DebtService,
 	expenseService service.ExpenseService,
 	reportService service.ReportService,
+	supplierService service.SupplierService,
+	stockPurchaseService service.StockPurchaseService,
+	stockOpnameService service.StockOpnameService,
 ) {
 	api := app.Group("/api/v1")
 
@@ -71,8 +74,12 @@ func SetupRoutes(
 	}
 	if stockService != nil {
 		owner.Get("/stock/movements", stockService.GetMovements)
-		owner.Post("/stock/in", stockService.StockIn)
-		owner.Post("/stock/adjust", stockService.StockAdjust)
+		owner.Get("/stock/low-stock", stockService.GetLowStock)
+	}
+
+	// === Inventory Pro (Aditya) ===
+	if supplierService != nil {
+		SetupInventoryProRoutes(owner, supplierService, stockPurchaseService, stockOpnameService)
 	}
 	if txService != nil {
 		owner.Post("/transactions/:id/void", txService.Void)

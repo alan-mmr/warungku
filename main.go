@@ -39,6 +39,9 @@ func main() {
 	debtRepo := repository.NewDebtRepository(dbPool)
 	expenseRepo := repository.NewExpenseRepository(dbPool)
 	reportRepo := repository.NewReportRepository(dbPool)
+	supplierRepo := repository.NewSupplierRepository(dbPool)
+	stockPurchaseRepo := repository.NewStockPurchaseRepository(dbPool)
+	stockOpnameRepo := repository.NewStockOpnameRepository(dbPool)
 
 	// 4. Initialize Services
 	authService := service.NewAuthService(userRepo, cfg.JWTSecret, cfg.JWTAccessExpMinutes)
@@ -52,6 +55,9 @@ func main() {
 	debtService := service.NewDebtService(debtRepo)
 	expenseService := service.NewExpenseService(expenseRepo)
 	reportService := service.NewReportService(reportRepo)
+	supplierService := service.NewSupplierService(supplierRepo)
+	stockPurchaseService := service.NewStockPurchaseService(stockPurchaseRepo, supplierRepo, stockRepo)
+	stockOpnameService := service.NewStockOpnameService(stockOpnameRepo, stockRepo)
 
 	// 5. Initialize Fiber App & Middleware
 	app := fiber.New(fiber.Config{
@@ -77,6 +83,9 @@ func main() {
 		debtService,
 		expenseService,
 		reportService,
+		supplierService,
+		stockPurchaseService,
+		stockOpnameService,
 	)
 
 	// 7. Start Server

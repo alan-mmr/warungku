@@ -37,12 +37,21 @@ warungku/
 │   │   ├── transaction.go
 │   │   ├── debt.go
 │   │   ├── expense.go
-│   │   └── report.go
+│   │   ├── report.go
+│   │   ├── supplier.go
+│   │   ├── stock_purchase.go
+│   │   └── stock_opname.go
 │   ├── repository/        # Data Access Layer (PostgreSQL)
 │   │   ├── dbtx.go
-│   │   └── user_repository.go
+│   │   ├── user_repository.go
+│   │   ├── supplier_repository.go
+│   │   ├── stock_purchase_repository.go
+│   │   └── stock_opname_repository.go
 │   └── service/           # Business Logic & Endpoint Delivery
-│       └── auth_service.go
+│       ├── auth_service.go
+│       ├── supplier_service.go
+│       ├── stock_purchase_service.go
+│       └── stock_opname_service.go
 ├── config/                # Environment & Database Pool Loader
 │   ├── config.go
 │   └── database.go
@@ -53,9 +62,11 @@ warungku/
 ├── middleware/            # Auth Guard, Role Guard, Business Scope
 │   └── auth_middleware.go
 ├── migrations/            # SQL DDL Database
-│   └── 001_init_schema.sql
+│   ├── 001_init_schema.sql
+│   └── 003_inventory_pro.sql
 ├── route/                 # Router Setup
-│   └── route.go
+│   ├── route.go
+│   └── inventory_pro_route.go
 ├── .env.example
 ├── .gitignore
 ├── go.mod
@@ -124,6 +135,7 @@ erDiagram
    ```bash
    psql -U postgres -d warungku_db -f migrations/001_init_schema.sql
    ```
+   Migrasi baru: jalankan migrations/003_inventory_pro.sql setelah 001 dan 002.
 
 3. **Konfigurasi Environment:**
    Salin file template `.env.example` menjadi `.env`:
@@ -137,6 +149,22 @@ erDiagram
    go run main.go
    ```
    Aplikasi akan menyala pada `http://localhost:3000`.
+
+---
+
+## Inventory Pro Endpoints (Aditya)
+
+| Method | Path | Role | Deskripsi |
+|---|---|---|---|
+| GET | `/api/v1/owner/suppliers` | owner | List supplier |
+| POST | `/api/v1/owner/suppliers` | owner | Tambah supplier |
+| GET | `/api/v1/owner/suppliers/:id` | owner | Detail supplier |
+| PUT | `/api/v1/owner/suppliers/:id` | owner | Update supplier |
+| DELETE | `/api/v1/owner/suppliers/:id` | owner | Hapus supplier |
+| POST | `/api/v1/owner/stock/purchases` | owner | Catat stok masuk dari supplier |
+| GET | `/api/v1/owner/stock/purchases` | owner | Riwayat stok masuk |
+| POST | `/api/v1/owner/stock/opname` | owner | Catat stock opname (audit selisih) |
+| GET | `/api/v1/owner/stock/opnames` | owner | Riwayat stock opname |
 
 ---
 
