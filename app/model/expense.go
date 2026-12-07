@@ -27,3 +27,18 @@ type ExpenseFilter struct {
 	StartDate string
 	EndDate   string
 }
+
+type ExpenseCategorySummaryItem struct {
+	Category    string  `json:"category"`
+	TotalAmount float64 `json:"total_amount"`
+	Count       int     `json:"count"`
+	Percentage  float64 `json:"percentage"`
+}
+
+type ExpenseSummaryResponse struct {
+	StartDate   string                       `json:"start_date"`
+	EndDate     string                       `json:"end_date"`
+	TotalCount  int                          `json:"total_count"`
+	TotalAmount float64                      `json:"total_amount"`
+	ByCategory  []ExpenseCategorySummaryItem `json:"by_category"`
+}

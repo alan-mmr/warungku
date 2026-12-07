@@ -161,3 +161,44 @@ type PaymentMethodAnalyticsResponse struct {
 	TotalAmount float64                      `json:"total_amount"`
 	Methods     []PaymentMethodAnalyticsItem `json:"methods"`
 }
+
+type InventoryValuationItem struct {
+	ProductID      string  `json:"product_id"`
+	CategoryName   string  `json:"category_name,omitempty"`
+	ProductName    string  `json:"product_name"`
+	SKU            string  `json:"sku,omitempty"`
+	Unit           string  `json:"unit"`
+	Stock          float64 `json:"stock"`
+	MinStock       float64 `json:"min_stock"`
+	CostPrice      float64 `json:"cost_price"`
+	Price          float64 `json:"price"`
+	InventoryValue float64 `json:"inventory_value"`
+	PotentialSales float64 `json:"potential_sales"`
+	IsLowStock     bool    `json:"is_low_stock"`
+}
+
+type InventoryValuationResponse struct {
+	TotalProducts       int                      `json:"total_products"`
+	TotalTrackedUnits   float64                  `json:"total_tracked_units"`
+	TotalInventoryCost  float64                  `json:"total_inventory_cost"`
+	TotalPotentialSales float64                  `json:"total_potential_sales"`
+	PotentialMargin     float64                  `json:"potential_margin"`
+	LowStockCount       int                      `json:"low_stock_count"`
+	OutOfStockCount     int                      `json:"out_of_stock_count"`
+	TotalOpnameLoss     float64                  `json:"total_opname_loss"`
+	Items               []InventoryValuationItem `json:"items"`
+}
+
+type OwnerDashboardResponse struct {
+	Today              DailyReportResponse   `json:"today"`
+	ThisMonth          MonthlyReportResponse `json:"this_month"`
+	OpenDebtsCount     int                   `json:"open_debts_count"`
+	OverdueDebtsCount  int                   `json:"overdue_debts_count"`
+	OverdueDebtsAmount float64               `json:"overdue_debts_amount"`
+	TotalProducts      int                   `json:"total_products"`
+	LowStockCount      int                   `json:"low_stock_count"`
+	OutOfStockCount    int                   `json:"out_of_stock_count"`
+	InventoryCostValue float64               `json:"inventory_cost_value"`
+	ActiveShiftsCount  int                   `json:"active_shifts_count"`
+	TopProducts        []TopProductItem      `json:"top_products"`
+}

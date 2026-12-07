@@ -17,9 +17,14 @@ type UserRepository interface {
 	CreateUserWithBusiness(ctx context.Context, u *model.User, b *model.Business) error
 	FindByEmail(ctx context.Context, email string) (*model.User, error)
 	FindByID(ctx context.Context, id string) (*model.User, error)
+	IsBusinessActive(ctx context.Context, businessID string) (bool, error)
+	UpdateProfile(ctx context.Context, id, name, email string) (*model.User, error)
 	UpdatePassword(ctx context.Context, id, passwordHash string) error
 	CreateEmployee(ctx context.Context, u *model.User) error
 	FindEmployeesByBusiness(ctx context.Context, businessID string) ([]model.User, error)
+	FindEmployeeByID(ctx context.Context, businessID, id string) (*model.User, error)
+	UpdateEmployee(ctx context.Context, businessID, id, name, email string) (*model.User, error)
+	ResetEmployeePassword(ctx context.Context, businessID, id, passwordHash string) error
 	UpdateEmployeeStatus(ctx context.Context, businessID, id string, isActive bool) error
 }
 
@@ -133,6 +138,48 @@ func (r *userRepository) FindByID(ctx context.Context, id string) (*model.User, 
 	return &u, nil
 }
 
+func (r *userRepository) IsBusinessActive(ctx context.Context, businessID string) (bool, error) {
+	if r.pool == nil {
+		return false, helper.ErrInternalServer
+	}
+
+	var isActive bool
+	err := r.pool.QueryRow(ctx, "SELECT is_active FROM businesses WHERE id = $1", businessID).Scan(&isActive)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return isActive, nil
+}
+
+func (r *userRepository) UpdateProfile(ctx context.Context, id, name, email string) (*model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		UPDATE users
+		SET name = $1, email = $2, updated_at = NOW()
+		WHERE id = $3
+		RETURNING id, business_id, name, email, role, is_active, created_at, updated_at
+	`
+	var u model.User
+	err := r.pool.QueryRow(ctx, query, name, email, id).
+		Scan(&u.ID, &u.BusinessID, &u.Name, &u.Email, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, helper.ErrNotFound
+		}
+		if isUniqueViolation(err) {
+			return nil, helper.ErrConflict
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
 func (r *userRepository) UpdatePassword(ctx context.Context, id, passwordHash string) error {
 	if r.pool == nil {
 		return helper.ErrInternalServer
@@ -200,6 +247,74 @@ func (r *userRepository) FindEmployeesByBusiness(ctx context.Context, businessID
 	}
 
 	return employees, nil
+}
+
+func (r *userRepository) FindEmployeeByID(ctx context.Context, businessID, id string) (*model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT id, business_id, name, email, role, is_active, created_at, updated_at
+		FROM users
+		WHERE business_id = $1 AND id = $2 AND role = 'cashier'
+	`
+	var u model.User
+	err := r.pool.QueryRow(ctx, query, businessID, id).
+		Scan(&u.ID, &u.BusinessID, &u.Name, &u.Email, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, helper.ErrNotFound
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *userRepository) UpdateEmployee(ctx context.Context, businessID, id, name, email string) (*model.User, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		UPDATE users
+		SET name = $1, email = $2, updated_at = NOW()
+		WHERE business_id = $3 AND id = $4 AND role = 'cashier'
+		RETURNING id, business_id, name, email, role, is_active, created_at, updated_at
+	`
+	var u model.User
+	err := r.pool.QueryRow(ctx, query, name, email, businessID, id).
+		Scan(&u.ID, &u.BusinessID, &u.Name, &u.Email, &u.Role, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, helper.ErrNotFound
+		}
+		if isUniqueViolation(err) {
+			return nil, helper.ErrConflict
+		}
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *userRepository) ResetEmployeePassword(ctx context.Context, businessID, id, passwordHash string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
+	query := `
+		UPDATE users
+		SET password_hash = $1, updated_at = NOW()
+		WHERE business_id = $2 AND id = $3 AND role = 'cashier'
+	`
+	tag, err := r.pool.Exec(ctx, query, passwordHash, businessID, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return helper.ErrNotFound
+	}
+	return nil
 }
 
 func (r *userRepository) UpdateEmployeeStatus(ctx context.Context, businessID, id string, isActive bool) error {

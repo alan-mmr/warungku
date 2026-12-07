@@ -23,3 +23,11 @@ type UpdateSupplierRequest struct {
 	Phone   *string `json:"phone"`
 	Address *string `json:"address"`
 }
+
+type SupplierSummary struct {
+	Supplier            Supplier        `json:"supplier"`
+	TotalOrders         int             `json:"total_orders"`
+	TotalPurchasedQty   float64         `json:"total_purchased_qty"`
+	TotalPurchaseAmount float64         `json:"total_purchase_amount"`
+	RecentPurchases     []StockPurchase `json:"recent_purchases"`
+}

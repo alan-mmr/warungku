@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"warungku/app/model"
@@ -19,6 +20,7 @@ type ExpenseRepository interface {
 	FindByID(ctx context.Context, businessID, id string) (*model.Expense, error)
 	Update(ctx context.Context, e *model.Expense) error
 	Delete(ctx context.Context, businessID, id string) error
+	GetSummary(ctx context.Context, businessID, startDate, endDate string) (*model.ExpenseSummaryResponse, error)
 }
 
 type expenseRepository struct {
@@ -167,4 +169,58 @@ func (r *expenseRepository) Delete(ctx context.Context, businessID, id string) e
 		return helper.ErrNotFound
 	}
 	return nil
+}
+
+func (r *expenseRepository) GetSummary(ctx context.Context, businessID, startDate, endDate string) (*model.ExpenseSummaryResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT category, COALESCE(SUM(amount), 0), COUNT(id)
+		FROM expenses
+		WHERE business_id = $1
+		  AND DATE(spent_at) >= $2::date
+		  AND DATE(spent_at) <= $3::date
+		GROUP BY category
+		ORDER BY SUM(amount) DESC, category ASC
+	`
+	rows, err := r.pool.Query(ctx, query, businessID, startDate, endDate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []model.ExpenseCategorySummaryItem
+	var totalAmount float64
+	var totalCount int
+	for rows.Next() {
+		var item model.ExpenseCategorySummaryItem
+		if err := rows.Scan(&item.Category, &item.TotalAmount, &item.Count); err != nil {
+			return nil, err
+		}
+		totalAmount += item.TotalAmount
+		totalCount += item.Count
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range items {
+		if totalAmount > 0 {
+			items[i].Percentage = math.Round(((items[i].TotalAmount/totalAmount)*100)*100) / 100
+		}
+	}
+	if items == nil {
+		items = []model.ExpenseCategorySummaryItem{}
+	}
+
+	return &model.ExpenseSummaryResponse{
+		StartDate:   startDate,
+		EndDate:     endDate,
+		TotalCount:  totalCount,
+		TotalAmount: roundMoney(totalAmount),
+		ByCategory:  items,
+	}, nil
 }

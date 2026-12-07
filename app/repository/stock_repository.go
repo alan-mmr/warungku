@@ -14,8 +14,10 @@ import (
 
 type StockRepository interface {
 	StockIn(ctx context.Context, businessID string, req model.StockInRequest, createdBy string) error
+	StockOut(ctx context.Context, businessID string, req model.StockOutRequest, createdBy string) error
 	StockAdjust(ctx context.Context, businessID string, req model.StockAdjustRequest, createdBy string) error
 	GetMovements(ctx context.Context, businessID, productID string) ([]model.StockMovement, error)
+	GetMovementsFiltered(ctx context.Context, businessID string, filter model.StockMovementFilter) ([]model.StockMovement, error)
 	GetLowStock(ctx context.Context, businessID string) ([]model.Product, error)
 }
 
@@ -27,28 +29,44 @@ func NewStockRepository(pool *pgxpool.Pool) StockRepository {
 	return &stockRepository{pool: pool}
 }
 
+func nullableUUIDParam(val string) any {
+	if val == "" {
+		return nil
+	}
+	return val
+}
+
 func (r *stockRepository) StockIn(ctx context.Context, businessID string, req model.StockInRequest, createdBy string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	// Check product
-	var exists bool
-	err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM products WHERE id = $1 AND business_id = $2 AND is_active = true)", req.ProductID, businessID).Scan(&exists)
-	if err != nil || !exists {
-		return helper.ErrNotFound
+	var productID string
+	err = tx.QueryRow(ctx, "SELECT id FROM products WHERE id = $1 AND business_id = $2 AND is_active = true FOR UPDATE", req.ProductID, businessID).Scan(&productID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return helper.ErrNotFound
+		}
+		return err
 	}
 
-	// Update product stock
-	updateQuery := `UPDATE products SET stock = stock + $1, updated_at = NOW() WHERE id = $2 AND business_id = $3`
-	_, err = tx.Exec(ctx, updateQuery, req.Qty, req.ProductID, businessID)
+	if req.CostPrice != nil && *req.CostPrice >= 0 {
+		updateQuery := `UPDATE products SET stock = stock + $1, cost_price = $2, updated_at = NOW() WHERE id = $3 AND business_id = $4`
+		_, err = tx.Exec(ctx, updateQuery, req.Qty, *req.CostPrice, req.ProductID, businessID)
+	} else {
+		updateQuery := `UPDATE products SET stock = stock + $1, updated_at = NOW() WHERE id = $2 AND business_id = $3`
+		_, err = tx.Exec(ctx, updateQuery, req.Qty, req.ProductID, businessID)
+	}
 	if err != nil {
 		return err
 	}
 
-	// Record movement
 	note := req.Note
 	if note == "" {
 		note = "Stok masuk (restock belanja)"
@@ -57,7 +75,7 @@ func (r *stockRepository) StockIn(ctx context.Context, businessID string, req mo
 		INSERT INTO stock_movements (business_id, product_id, type, qty, note, ref_type, created_by, created_at)
 		VALUES ($1, $2, 'in', $3, $4, 'manual_in', $5, NOW())
 	`
-	_, err = tx.Exec(ctx, mvQuery, businessID, req.ProductID, req.Qty, note, createdBy)
+	_, err = tx.Exec(ctx, mvQuery, businessID, req.ProductID, req.Qty, note, nullableUUIDParam(createdBy))
 	if err != nil {
 		return err
 	}
@@ -65,16 +83,70 @@ func (r *stockRepository) StockIn(ctx context.Context, businessID string, req mo
 	return tx.Commit(ctx)
 }
 
-func (r *stockRepository) StockAdjust(ctx context.Context, businessID string, req model.StockAdjustRequest, createdBy string) error {
+func (r *stockRepository) StockOut(ctx context.Context, businessID string, req model.StockOutRequest, createdBy string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 
-	// Get current stock
+	var pName string
 	var currentStock float64
-	err = tx.QueryRow(ctx, "SELECT stock FROM products WHERE id = $1 AND business_id = $2 AND is_active = true", req.ProductID, businessID).Scan(&currentStock)
+	var trackStock bool
+	err = tx.QueryRow(
+		ctx,
+		"SELECT name, stock, track_stock FROM products WHERE id = $1 AND business_id = $2 AND is_active = true FOR UPDATE",
+		req.ProductID, businessID,
+	).Scan(&pName, &currentStock, &trackStock)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return helper.ErrNotFound
+		}
+		return err
+	}
+
+	if trackStock && currentStock < req.Qty {
+		return fmt.Errorf("%w: produk '%s' sisa %v, diminta keluar %v", helper.ErrOutOfStock, pName, currentStock, req.Qty)
+	}
+
+	if trackStock {
+		if _, err := tx.Exec(ctx, "UPDATE products SET stock = stock - $1, updated_at = NOW() WHERE id = $2 AND business_id = $3", req.Qty, req.ProductID, businessID); err != nil {
+			return err
+		}
+	}
+
+	note := req.Note
+	if note == "" {
+		note = "Stok keluar manual"
+	}
+	mvQuery := `
+		INSERT INTO stock_movements (business_id, product_id, type, qty, note, ref_type, created_by, created_at)
+		VALUES ($1, $2, 'out', -$3, $4, 'manual_out', $5, NOW())
+	`
+	if _, err := tx.Exec(ctx, mvQuery, businessID, req.ProductID, req.Qty, note, nullableUUIDParam(createdBy)); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (r *stockRepository) StockAdjust(ctx context.Context, businessID string, req model.StockAdjustRequest, createdBy string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var currentStock float64
+	err = tx.QueryRow(ctx, "SELECT stock FROM products WHERE id = $1 AND business_id = $2 AND is_active = true FOR UPDATE", req.ProductID, businessID).Scan(&currentStock)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return helper.ErrNotFound
@@ -84,14 +156,12 @@ func (r *stockRepository) StockAdjust(ctx context.Context, businessID string, re
 
 	diff := req.ActualStock - currentStock
 
-	// Update stock to actual
 	updateQuery := `UPDATE products SET stock = $1, updated_at = NOW() WHERE id = $2 AND business_id = $3`
 	_, err = tx.Exec(ctx, updateQuery, req.ActualStock, req.ProductID, businessID)
 	if err != nil {
 		return err
 	}
 
-	// Record movement
 	note := req.Note
 	if note == "" {
 		note = fmt.Sprintf("Penyesuaian stok fisik (opname): %v -> %v", currentStock, req.ActualStock)
@@ -100,7 +170,7 @@ func (r *stockRepository) StockAdjust(ctx context.Context, businessID string, re
 		INSERT INTO stock_movements (business_id, product_id, type, qty, note, ref_type, created_by, created_at)
 		VALUES ($1, $2, 'adjust', $3, $4, 'stock_opname', $5, NOW())
 	`
-	_, err = tx.Exec(ctx, mvQuery, businessID, req.ProductID, diff, note, createdBy)
+	_, err = tx.Exec(ctx, mvQuery, businessID, req.ProductID, diff, note, nullableUUIDParam(createdBy))
 	if err != nil {
 		return err
 	}
@@ -109,16 +179,41 @@ func (r *stockRepository) StockAdjust(ctx context.Context, businessID string, re
 }
 
 func (r *stockRepository) GetMovements(ctx context.Context, businessID, productID string) ([]model.StockMovement, error) {
+	return r.GetMovementsFiltered(ctx, businessID, model.StockMovementFilter{ProductID: productID})
+}
+
+func (r *stockRepository) GetMovementsFiltered(ctx context.Context, businessID string, filter model.StockMovementFilter) ([]model.StockMovement, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
-		SELECT sm.id, sm.business_id, sm.product_id, p.name AS product_name, sm.type, sm.qty, sm.note, sm.ref_type, sm.ref_id, sm.created_by, sm.created_at
+		SELECT sm.id, sm.business_id, sm.product_id, p.name AS product_name, sm.type, sm.qty, COALESCE(sm.note, ''), sm.ref_type, sm.ref_id, sm.created_by, sm.created_at
 		FROM stock_movements sm
 		JOIN products p ON sm.product_id = p.id
 		WHERE sm.business_id = $1
 	`
 	args := []any{businessID}
-	if productID != "" {
-		query += " AND sm.product_id = $2"
-		args = append(args, productID)
+	argIdx := 2
+	if filter.ProductID != "" {
+		query += fmt.Sprintf(" AND sm.product_id = $%d", argIdx)
+		args = append(args, filter.ProductID)
+		argIdx++
+	}
+	if filter.Type != "" {
+		query += fmt.Sprintf(" AND sm.type = $%d", argIdx)
+		args = append(args, filter.Type)
+		argIdx++
+	}
+	if filter.StartDate != "" {
+		query += fmt.Sprintf(" AND DATE(sm.created_at) >= $%d::date", argIdx)
+		args = append(args, filter.StartDate)
+		argIdx++
+	}
+	if filter.EndDate != "" {
+		query += fmt.Sprintf(" AND DATE(sm.created_at) <= $%d::date", argIdx)
+		args = append(args, filter.EndDate)
+		argIdx++
 	}
 	query += " ORDER BY sm.created_at DESC LIMIT 100"
 
@@ -139,13 +234,20 @@ func (r *stockRepository) GetMovements(ctx context.Context, businessID, productI
 		}
 		movements = append(movements, sm)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	return movements, nil
 }
 
 func (r *stockRepository) GetLowStock(ctx context.Context, businessID string) ([]model.Product, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
 	query := `
-		SELECT p.id, p.business_id, p.category_id, c.name AS category_name, p.name, p.sku, p.unit, 
+		SELECT p.id, p.business_id, p.category_id, c.name AS category_name, p.name, p.sku, p.unit,
 		       p.price, p.cost_price, p.track_stock, p.stock, p.min_stock, p.is_active, p.created_at, p.updated_at
 		FROM products p
 		LEFT JOIN categories c ON p.category_id = c.id
@@ -168,6 +270,9 @@ func (r *stockRepository) GetLowStock(ctx context.Context, businessID string) ([
 			return nil, err
 		}
 		list = append(list, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	return list, nil

@@ -18,6 +18,8 @@ type AuthService interface {
 	RegisterOwner(c *fiber.Ctx) error
 	Login(c *fiber.Ctx) error
 	GetMe(c *fiber.Ctx) error
+	UpdateProfile(c *fiber.Ctx) error
+	RefreshToken(c *fiber.Ctx) error
 	ChangePassword(c *fiber.Ctx) error
 }
 
@@ -132,6 +134,16 @@ func (s *authService) Login(c *fiber.Ctx) error {
 		return helper.TranslateError(c, fmt.Errorf("%w: akun dinonaktifkan", helper.ErrForbidden))
 	}
 
+	if user.Role != "admin" && user.BusinessID != nil && *user.BusinessID != "" {
+		active, err := s.userRepo.IsBusinessActive(c.Context(), *user.BusinessID)
+		if err != nil {
+			return helper.TranslateError(c, err)
+		}
+		if !active {
+			return helper.TranslateError(c, fmt.Errorf("%w: usaha sedang dinonaktifkan oleh administrator", helper.ErrForbidden))
+		}
+	}
+
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
 		return helper.TranslateError(c, helper.ErrUnauthorized)
 	}
@@ -163,6 +175,80 @@ func (s *authService) GetMe(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(user))
+}
+
+func (s *authService) UpdateProfile(c *fiber.Ctx) error {
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	var req model.UpdateProfileRequest
+	if err := c.BodyParser(&req); err != nil {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	req.Name = strings.TrimSpace(req.Name)
+	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	if req.Name == "" || req.Email == "" {
+		return helper.TranslateError(c, fmt.Errorf("%w: nama dan email wajib diisi", helper.ErrBadRequest))
+	}
+	if !strings.Contains(req.Email, "@") {
+		return helper.TranslateError(c, fmt.Errorf("%w: format email tidak valid", helper.ErrBadRequest))
+	}
+
+	existing, err := s.userRepo.FindByEmail(c.Context(), req.Email)
+	if err == nil && existing != nil && existing.ID != userID {
+		return helper.TranslateError(c, helper.ErrConflict)
+	}
+	if err != nil && !errors.Is(err, helper.ErrNotFound) {
+		return helper.TranslateError(c, err)
+	}
+
+	updated, err := s.userRepo.UpdateProfile(c.Context(), userID, req.Name, req.Email)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(updated))
+}
+
+func (s *authService) RefreshToken(c *fiber.Ctx) error {
+	userID, ok := c.Locals(middleware.CtxUserID).(string)
+	if !ok || userID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	user, err := s.userRepo.FindByID(c.Context(), userID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	if !user.IsActive {
+		return helper.TranslateError(c, fmt.Errorf("%w: akun dinonaktifkan", helper.ErrForbidden))
+	}
+	if user.Role != "admin" && user.BusinessID != nil && *user.BusinessID != "" {
+		active, err := s.userRepo.IsBusinessActive(c.Context(), *user.BusinessID)
+		if err != nil {
+			return helper.TranslateError(c, err)
+		}
+		if !active {
+			return helper.TranslateError(c, fmt.Errorf("%w: usaha sedang dinonaktifkan oleh administrator", helper.ErrForbidden))
+		}
+	}
+
+	token, err := helper.GenerateAccessToken(helper.JWTPayload{
+		UserID:     user.ID,
+		BusinessID: user.BusinessID,
+		Role:       user.Role,
+	}, s.jwtSecret, s.expMinutes)
+	if err != nil {
+		return helper.TranslateError(c, helper.ErrInternalServer)
+	}
+
+	return c.JSON(helper.SuccessResponse(model.LoginResponse{
+		Token: token,
+		User:  *user,
+	}))
 }
 
 func ValidatePasswordChange(req model.ChangePasswordRequest) error {

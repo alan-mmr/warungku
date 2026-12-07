@@ -17,6 +17,7 @@ import (
 type SupplierService interface {
 	FindAll(c *fiber.Ctx) error
 	FindByID(c *fiber.Ctx) error
+	GetSummary(c *fiber.Ctx) error
 	Create(c *fiber.Ctx) error
 	Update(c *fiber.Ctx) error
 	Delete(c *fiber.Ctx) error
@@ -45,7 +46,13 @@ func (s *supplierService) FindAll(c *fiber.Ctx) error {
 		return helper.TranslateError(c, err)
 	}
 
-	list, err := s.supplierRepo.FindAllByBusiness(c.Context(), businessID)
+	search := strings.TrimSpace(c.Query("search"))
+	var list []model.Supplier
+	if search != "" {
+		list, err = s.supplierRepo.SearchByBusiness(c.Context(), businessID, search)
+	} else {
+		list, err = s.supplierRepo.FindAllByBusiness(c.Context(), businessID)
+	}
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
@@ -61,11 +68,37 @@ func (s *supplierService) FindByID(c *fiber.Ctx) error {
 		return helper.TranslateError(c, err)
 	}
 
-	supplier, err := s.supplierRepo.FindByID(c.Context(), businessID, c.Params("id"))
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	supplier, err := s.supplierRepo.FindByID(c.Context(), businessID, id)
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
 	return c.JSON(helper.SuccessResponse(supplier))
+}
+
+func (s *supplierService) GetSummary(c *fiber.Ctx) error {
+	businessID, _, err := s.resolveScope(c)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	summary, err := s.supplierRepo.GetSummary(c.Context(), businessID, id)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	if summary.RecentPurchases == nil {
+		summary.RecentPurchases = []model.StockPurchase{}
+	}
+	return c.JSON(helper.SuccessResponse(summary))
 }
 
 func (s *supplierService) Create(c *fiber.Ctx) error {
@@ -80,8 +113,10 @@ func (s *supplierService) Create(c *fiber.Ctx) error {
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
+	req.Phone = normalizeOptionalString(req.Phone)
+	req.Address = normalizeOptionalString(req.Address)
 	if req.Name == "" {
-		return helper.TranslateError(c, helper.ErrBadRequest)
+		return helper.TranslateError(c, fmt.Errorf("%w: nama supplier wajib diisi", helper.ErrBadRequest))
 	}
 
 	supplier, err := s.supplierRepo.Create(c.Context(), businessID, req)
@@ -97,17 +132,24 @@ func (s *supplierService) Update(c *fiber.Ctx) error {
 		return helper.TranslateError(c, err)
 	}
 
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	var req model.UpdateSupplierRequest
 	if err := c.BodyParser(&req); err != nil {
 		return helper.TranslateError(c, helper.ErrBadRequest)
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
+	req.Phone = normalizeOptionalString(req.Phone)
+	req.Address = normalizeOptionalString(req.Address)
 	if req.Name == "" {
-		return helper.TranslateError(c, helper.ErrBadRequest)
+		return helper.TranslateError(c, fmt.Errorf("%w: nama supplier wajib diisi", helper.ErrBadRequest))
 	}
 
-	supplier, err := s.supplierRepo.Update(c.Context(), businessID, c.Params("id"), req)
+	supplier, err := s.supplierRepo.Update(c.Context(), businessID, id, req)
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
@@ -120,7 +162,12 @@ func (s *supplierService) Delete(c *fiber.Ctx) error {
 		return helper.TranslateError(c, err)
 	}
 
-	if err := s.supplierRepo.Delete(c.Context(), businessID, c.Params("id")); err != nil {
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	if err := s.supplierRepo.Delete(c.Context(), businessID, id); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return helper.TranslateError(c, fmt.Errorf("%w: supplier tidak bisa dihapus karena sudah memiliki riwayat pembelian", helper.ErrBadRequest))

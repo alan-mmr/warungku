@@ -20,13 +20,15 @@ import (
 )
 
 type fakeUserRepo struct {
-	users     map[string]*model.User
-	employees []model.User
+	users          map[string]*model.User
+	employees      []model.User
+	inactiveBizIDs map[string]bool
 }
 
 func newFakeUserRepo() *fakeUserRepo {
 	return &fakeUserRepo{
-		users: make(map[string]*model.User),
+		users:          make(map[string]*model.User),
+		inactiveBizIDs: make(map[string]bool),
 	}
 }
 
@@ -48,6 +50,25 @@ func (f *fakeUserRepo) FindByID(_ context.Context, id string) (*model.User, erro
 		return u, nil
 	}
 	return nil, helper.ErrNotFound
+}
+
+func (f *fakeUserRepo) IsBusinessActive(_ context.Context, businessID string) (bool, error) {
+	if f.inactiveBizIDs != nil && f.inactiveBizIDs[businessID] {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (f *fakeUserRepo) UpdateProfile(_ context.Context, id, name, email string) (*model.User, error) {
+	u, ok := f.users[id]
+	if !ok {
+		return nil, helper.ErrNotFound
+	}
+	u.Name = name
+	u.Email = email
+	u.UpdatedAt = time.Now()
+	copied := *u
+	return &copied, nil
 }
 
 func (f *fakeUserRepo) UpdatePassword(_ context.Context, id, passwordHash string) error {
@@ -76,6 +97,46 @@ func (f *fakeUserRepo) FindEmployeesByBusiness(_ context.Context, businessID str
 		}
 	}
 	return result, nil
+}
+
+func (f *fakeUserRepo) FindEmployeeByID(_ context.Context, businessID, id string) (*model.User, error) {
+	for _, emp := range f.employees {
+		if emp.ID == id && emp.BusinessID != nil && *emp.BusinessID == businessID && emp.Role == "cashier" {
+			copied := emp
+			return &copied, nil
+		}
+	}
+	return nil, helper.ErrNotFound
+}
+
+func (f *fakeUserRepo) UpdateEmployee(_ context.Context, businessID, id, name, email string) (*model.User, error) {
+	for i, emp := range f.employees {
+		if emp.ID == id && emp.BusinessID != nil && *emp.BusinessID == businessID && emp.Role == "cashier" {
+			f.employees[i].Name = name
+			f.employees[i].Email = email
+			f.employees[i].UpdatedAt = time.Now()
+			if u, ok := f.users[id]; ok {
+				u.Name = name
+				u.Email = email
+			}
+			copied := f.employees[i]
+			return &copied, nil
+		}
+	}
+	return nil, helper.ErrNotFound
+}
+
+func (f *fakeUserRepo) ResetEmployeePassword(_ context.Context, businessID, id, passwordHash string) error {
+	for i, emp := range f.employees {
+		if emp.ID == id && emp.BusinessID != nil && *emp.BusinessID == businessID && emp.Role == "cashier" {
+			f.employees[i].PasswordHash = passwordHash
+			if u, ok := f.users[id]; ok {
+				u.PasswordHash = passwordHash
+			}
+			return nil
+		}
+	}
+	return helper.ErrNotFound
 }
 
 func (f *fakeUserRepo) UpdateEmployeeStatus(_ context.Context, businessID, id string, isActive bool) error {

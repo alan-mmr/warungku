@@ -17,6 +17,7 @@ type CustomerService interface {
 	FindAll(c *fiber.Ctx) error
 	FindByID(c *fiber.Ctx) error
 	Update(c *fiber.Ctx) error
+	Delete(c *fiber.Ctx) error
 	GetSummary(c *fiber.Ctx) error
 }
 
@@ -141,6 +142,27 @@ func (s *customerService) Update(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(customer))
+}
+
+func (s *customerService) Delete(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	if err := s.customerRepo.Delete(c.Context(), businessID, id); err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	return c.JSON(helper.SuccessResponse(fiber.Map{
+		"message": "pelanggan berhasil dihapus",
+		"id":      id,
+	}))
 }
 
 func (s *customerService) GetSummary(c *fiber.Ctx) error {

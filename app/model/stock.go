@@ -7,7 +7,7 @@ type StockMovement struct {
 	BusinessID  string    `json:"business_id"`
 	ProductID   string    `json:"product_id"`
 	ProductName string    `json:"product_name,omitempty"`
-	Type        string    `json:"type"` // 'in', 'out', 'adjust', 'sale', 'void_return'
+	Type        string    `json:"type"`
 	Qty         float64   `json:"qty"`
 	Note        string    `json:"note"`
 	RefType     *string   `json:"ref_type,omitempty"`
@@ -17,6 +17,13 @@ type StockMovement struct {
 }
 
 type StockInRequest struct {
+	ProductID string   `json:"product_id"`
+	Qty       float64  `json:"qty"`
+	CostPrice *float64 `json:"cost_price,omitempty"`
+	Note      string   `json:"note"`
+}
+
+type StockOutRequest struct {
 	ProductID string  `json:"product_id"`
 	Qty       float64 `json:"qty"`
 	Note      string  `json:"note"`
@@ -26,4 +33,11 @@ type StockAdjustRequest struct {
 	ProductID   string  `json:"product_id"`
 	ActualStock float64 `json:"actual_stock"`
 	Note        string  `json:"note"`
+}
+
+type StockMovementFilter struct {
+	ProductID string
+	Type      string
+	StartDate string
+	EndDate   string
 }

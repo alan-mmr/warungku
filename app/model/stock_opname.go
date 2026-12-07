@@ -22,3 +22,18 @@ type CreateStockOpnameRequest struct {
 	Reason        string  `json:"reason"`
 	Notes         *string `json:"notes"`
 }
+
+type OpnameReasonBreakdown struct {
+	Reason        string  `json:"reason"`
+	Count         int     `json:"count"`
+	TotalDiffQty  float64 `json:"total_diff_qty"`
+	EstimatedLoss float64 `json:"estimated_loss"`
+}
+
+type StockOpnameSummary struct {
+	TotalOpnames       int                     `json:"total_opnames"`
+	TotalShortageCount int                     `json:"total_shortage_count"`
+	TotalSurplusCount  int                     `json:"total_surplus_count"`
+	TotalEstimatedLoss float64                 `json:"total_estimated_loss"`
+	ByReason           []OpnameReasonBreakdown `json:"by_reason"`
+}
