@@ -25,9 +25,13 @@ type ReportService interface {
 	DebtAgingReport(c *fiber.Ctx) error
 	CashierPerformance(c *fiber.Ctx) error
 	PaymentMethodAnalytics(c *fiber.Ctx) error
+	InventoryValuation(c *fiber.Ctx) error
+	OwnerDashboard(c *fiber.Ctx) error
 	ExportCSV(c *fiber.Ctx) error
 	ExportDebtsCSV(c *fiber.Ctx) error
 	ExportExpensesCSV(c *fiber.Ctx) error
+	ExportInventoryCSV(c *fiber.Ctx) error
+	ExportPurchasesCSV(c *fiber.Ctx) error
 }
 
 type reportService struct {
@@ -656,4 +660,254 @@ func (s *reportService) PaymentMethodAnalytics(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(helper.SuccessResponse(report))
+}
+
+func BuildInventoryReportCSV(report *model.InventoryValuationResponse) ([]byte, error) {
+	if report == nil {
+		return nil, fmt.Errorf("%w: data inventaris tidak tersedia", helper.ErrInternalServer)
+	}
+
+	var buf bytes.Buffer
+	writer := csv.NewWriter(&buf)
+
+	if err := writer.Write([]string{"RINGKASAN VALUASI INVENTARIS"}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"Metrik", "Nilai"}); err != nil {
+		return nil, err
+	}
+	summaryRows := [][]string{
+		{"Total Produk Aktif", strconv.Itoa(report.TotalProducts)},
+		{"Total Unit Stok Terlacak", formatDecimal(report.TotalTrackedUnits)},
+		{"Total Nilai Modal Gudang", formatDecimal(report.TotalInventoryCost)},
+		{"Total Potensi Nilai Jual", formatDecimal(report.TotalPotentialSales)},
+		{"Potensi Margin", formatDecimal(report.PotentialMargin)},
+		{"Produk Stok Menipis", strconv.Itoa(report.LowStockCount)},
+		{"Produk Stok Habis", strconv.Itoa(report.OutOfStockCount)},
+		{"Total Estimasi Kerugian Opname", formatDecimal(report.TotalOpnameLoss)},
+	}
+	for _, row := range summaryRows {
+		if err := writer.Write(row); err != nil {
+			return nil, err
+		}
+	}
+	if err := writer.Write([]string{}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"DAFTAR PRODUK & STOK"}); err != nil {
+		return nil, err
+	}
+	headers := []string{
+		"ID Produk",
+		"Kategori",
+		"Nama Produk",
+		"SKU",
+		"Satuan",
+		"Stok",
+		"Stok Min",
+		"Harga Modal",
+		"Harga Jual",
+		"Nilai Modal",
+		"Potensi Jual",
+		"Stok Menipis",
+	}
+	if err := writer.Write(headers); err != nil {
+		return nil, err
+	}
+
+	for _, item := range report.Items {
+		lowLabel := "tidak"
+		if item.IsLowStock {
+			lowLabel = "ya"
+		}
+		row := []string{
+			sanitizeCSVCell(item.ProductID),
+			sanitizeCSVCell(item.CategoryName),
+			sanitizeCSVCell(item.ProductName),
+			sanitizeCSVCell(item.SKU),
+			sanitizeCSVCell(item.Unit),
+			formatDecimal(item.Stock),
+			formatDecimal(item.MinStock),
+			formatDecimal(item.CostPrice),
+			formatDecimal(item.Price),
+			formatDecimal(item.InventoryValue),
+			formatDecimal(item.PotentialSales),
+			lowLabel,
+		}
+		if err := writer.Write(row); err != nil {
+			return nil, err
+		}
+	}
+
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *reportService) InventoryValuation(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	report, err := s.reportRepo.GetInventoryValuation(c.Context(), businessID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	if report.Items == nil {
+		report.Items = []model.InventoryValuationItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(report))
+}
+
+func (s *reportService) ExportInventoryCSV(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	report, err := s.reportRepo.GetInventoryValuation(c.Context(), businessID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	csvBytes, err := BuildInventoryReportCSV(report)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	filename := fmt.Sprintf("laporan-inventaris-%s.csv", time.Now().Format("2006-01-02"))
+	c.Set("Content-Type", "text/csv; charset=utf-8")
+	c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
+	c.Set("Cache-Control", "no-store")
+
+	return c.Status(fiber.StatusOK).Send(csvBytes)
+}
+
+func (s *reportService) OwnerDashboard(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	dashboard, err := s.reportRepo.GetOwnerDashboard(c.Context(), businessID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	if dashboard.TopProducts == nil {
+		dashboard.TopProducts = []model.TopProductItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(dashboard))
+}
+
+func BuildPurchasesReportCSV(purchases []model.StockPurchase, startDate, endDate string) ([]byte, error) {
+	var buf bytes.Buffer
+	writer := csv.NewWriter(&buf)
+
+	if err := writer.Write([]string{"LAPORAN PEMBELIAN / RESTOCK SUPPLIER"}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"Periode", fmt.Sprintf("%s s/d %s", startDate, endDate)}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{}); err != nil {
+		return nil, err
+	}
+
+	headers := []string{
+		"ID Pembelian",
+		"Tanggal",
+		"Supplier",
+		"Produk",
+		"Qty",
+		"Harga Beli",
+		"Total Harga",
+		"Catatan",
+	}
+	if err := writer.Write(headers); err != nil {
+		return nil, err
+	}
+
+	var totalSpent float64
+	var totalQty float64
+	for _, p := range purchases {
+		note := ""
+		if p.Note != nil {
+			note = *p.Note
+		}
+		totalSpent += p.TotalPrice
+		totalQty += p.Qty
+		row := []string{
+			sanitizeCSVCell(p.ID),
+			p.CreatedAt.Format("2006-01-02 15:04:05"),
+			sanitizeCSVCell(p.SupplierName),
+			sanitizeCSVCell(p.ProductName),
+			formatDecimal(p.Qty),
+			formatDecimal(p.PurchasePrice),
+			formatDecimal(p.TotalPrice),
+			sanitizeCSVCell(note),
+		}
+		if err := writer.Write(row); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := writer.Write([]string{}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"Total Transaksi Restock", strconv.Itoa(len(purchases))}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"Total Qty Masuk", formatDecimal(totalQty)}); err != nil {
+		return nil, err
+	}
+	if err := writer.Write([]string{"Total Belanja Modal", formatDecimal(totalSpent)}); err != nil {
+		return nil, err
+	}
+
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (s *reportService) ExportPurchasesCSV(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	startDate, endDate, err := ResolveExportDateRange(
+		c.Query("start_date"),
+		c.Query("end_date"),
+		c.Query("month"),
+		c.Query("date"),
+		time.Now(),
+	)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	supplierID := strings.TrimSpace(c.Query("supplier_id"))
+	purchases, err := s.reportRepo.GetPurchasesForExport(c.Context(), businessID, startDate, endDate, supplierID)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	csvBytes, err := BuildPurchasesReportCSV(purchases, startDate, endDate)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	filename := fmt.Sprintf("laporan-pembelian-%s-to-%s.csv", startDate, endDate)
+	c.Set("Content-Type", "text/csv; charset=utf-8")
+	c.Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
+	c.Set("Cache-Control", "no-store")
+
+	return c.Status(fiber.StatusOK).Send(csvBytes)
 }

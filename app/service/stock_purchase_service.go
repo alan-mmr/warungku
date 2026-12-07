@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"warungku/app/model"
@@ -15,6 +16,7 @@ import (
 type StockPurchaseService interface {
 	Create(c *fiber.Ctx) error
 	FindAll(c *fiber.Ctx) error
+	FindByID(c *fiber.Ctx) error
 }
 
 type stockPurchaseService struct {
@@ -45,36 +47,38 @@ func (s *stockPurchaseService) Create(c *fiber.Ctx) error {
 
 	req.SupplierID = strings.TrimSpace(req.SupplierID)
 	req.ProductID = strings.TrimSpace(req.ProductID)
+	req.Note = normalizeOptionalString(req.Note)
 	if req.SupplierID == "" || req.ProductID == "" {
 		return helper.TranslateError(c, fmt.Errorf("%w: supplier_id dan product_id wajib diisi", helper.ErrBadRequest))
 	}
-	if req.Qty <= 0 {
+	if math.IsNaN(req.Qty) || math.IsInf(req.Qty, 0) || req.Qty <= 0 {
 		return helper.TranslateError(c, fmt.Errorf("%w: qty harus lebih dari 0", helper.ErrBadRequest))
 	}
-	if req.PurchasePrice <= 0 {
+	if math.IsNaN(req.PurchasePrice) || math.IsInf(req.PurchasePrice, 0) || req.PurchasePrice <= 0 {
 		return helper.TranslateError(c, fmt.Errorf("%w: purchase_price harus lebih dari 0", helper.ErrBadRequest))
 	}
 
-	// Validasi supplier milik business_id yang sama (FindByID sudah filter business_id)
-	if _, err := s.supplierRepo.FindByID(c.Context(), businessID, req.SupplierID); err != nil {
+	supplier, err := s.supplierRepo.FindByID(c.Context(), businessID, req.SupplierID)
+	if err != nil {
 		return helper.TranslateError(c, err)
 	}
 
-	totalPrice := req.Qty * req.PurchasePrice
+	totalPrice := math.Round((req.Qty*req.PurchasePrice)*100) / 100
 
 	purchase, err := s.purchaseRepo.Create(c.Context(), businessID, req, totalPrice, userID)
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
 
-	// best-effort compensation: StockIn punya tx sendiri, tidak bisa dibungkus dalam tx yang sama
-	stockNote := ""
-	if req.Note != nil {
-		stockNote = *req.Note
+	stockNote := fmt.Sprintf("Restock dari supplier %s", supplier.Name)
+	if req.Note != nil && *req.Note != "" {
+		stockNote = fmt.Sprintf("%s: %s", stockNote, *req.Note)
 	}
+	purchasePrice := req.PurchasePrice
 	if err := s.stockRepo.StockIn(c.Context(), businessID, model.StockInRequest{
 		ProductID: req.ProductID,
 		Qty:       req.Qty,
+		CostPrice: &purchasePrice,
 		Note:      stockNote,
 	}, userID); err != nil {
 		_ = s.purchaseRepo.Delete(c.Context(), businessID, purchase.ID)
@@ -90,7 +94,16 @@ func (s *stockPurchaseService) FindAll(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrUnauthorized)
 	}
 
-	list, err := s.purchaseRepo.FindAllByBusiness(c.Context(), businessID)
+	supplierID := strings.TrimSpace(c.Query("supplier_id"))
+	productID := strings.TrimSpace(c.Query("product_id"))
+
+	var list []model.StockPurchase
+	var err error
+	if supplierID != "" || productID != "" {
+		list, err = s.purchaseRepo.FindFiltered(c.Context(), businessID, supplierID, productID)
+	} else {
+		list, err = s.purchaseRepo.FindAllByBusiness(c.Context(), businessID)
+	}
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
@@ -98,4 +111,22 @@ func (s *stockPurchaseService) FindAll(c *fiber.Ctx) error {
 		list = []model.StockPurchase{}
 	}
 	return c.JSON(helper.SuccessResponse(list))
+}
+
+func (s *stockPurchaseService) FindByID(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrUnauthorized)
+	}
+
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
+	purchase, err := s.purchaseRepo.FindByID(c.Context(), businessID, id)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	return c.JSON(helper.SuccessResponse(purchase))
 }

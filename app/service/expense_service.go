@@ -20,6 +20,7 @@ type ExpenseService interface {
 	FindByID(c *fiber.Ctx) error
 	Update(c *fiber.Ctx) error
 	Delete(c *fiber.Ctx) error
+	GetSummary(c *fiber.Ctx) error
 }
 
 type expenseService struct {
@@ -252,4 +253,32 @@ func (s *expenseService) Delete(c *fiber.Ctx) error {
 		"message": "pengeluaran berhasil dihapus",
 		"id":      id,
 	}))
+}
+
+func (s *expenseService) GetSummary(c *fiber.Ctx) error {
+	businessID, ok := c.Locals(middleware.CtxBusinessID).(string)
+	if !ok || businessID == "" {
+		return helper.TranslateError(c, helper.ErrForbidden)
+	}
+
+	startDate, endDate, err := ResolveExportDateRange(
+		c.Query("start_date"),
+		c.Query("end_date"),
+		c.Query("month"),
+		c.Query("date"),
+		time.Now(),
+	)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+
+	summary, err := s.expenseRepo.GetSummary(c.Context(), businessID, startDate, endDate)
+	if err != nil {
+		return helper.TranslateError(c, err)
+	}
+	if summary.ByCategory == nil {
+		summary.ByCategory = []model.ExpenseCategorySummaryItem{}
+	}
+
+	return c.JSON(helper.SuccessResponse(summary))
 }

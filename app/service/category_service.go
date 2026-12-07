@@ -1,7 +1,7 @@
 package service
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 
 	"warungku/app/model"
@@ -41,7 +41,7 @@ func (s *categoryService) Create(c *fiber.Ctx) error {
 
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		return helper.TranslateError(c, errors.New("nama kategori wajib diisi"))
+		return helper.TranslateError(c, fmt.Errorf("%w: nama kategori wajib diisi", helper.ErrBadRequest))
 	}
 
 	category := model.Category{
@@ -62,7 +62,14 @@ func (s *categoryService) FindAll(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	categories, err := s.categoryRepo.FindAll(c.Context(), businessID)
+	search := strings.TrimSpace(c.Query("search"))
+	var categories []model.Category
+	var err error
+	if search != "" {
+		categories, err = s.categoryRepo.SearchByBusiness(c.Context(), businessID, search)
+	} else {
+		categories, err = s.categoryRepo.FindAll(c.Context(), businessID)
+	}
 	if err != nil {
 		return helper.TranslateError(c, err)
 	}
@@ -80,7 +87,11 @@ func (s *categoryService) FindByID(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	id := c.Params("id")
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	category, err := s.categoryRepo.FindByID(c.Context(), businessID, id)
 	if err != nil {
 		return helper.TranslateError(c, err)
@@ -95,7 +106,11 @@ func (s *categoryService) Update(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	id := c.Params("id")
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	var req model.UpdateCategoryRequest
 	if err := c.BodyParser(&req); err != nil {
 		return helper.TranslateError(c, helper.ErrBadRequest)
@@ -103,7 +118,7 @@ func (s *categoryService) Update(c *fiber.Ctx) error {
 
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		return helper.TranslateError(c, errors.New("nama kategori wajib diisi"))
+		return helper.TranslateError(c, fmt.Errorf("%w: nama kategori wajib diisi", helper.ErrBadRequest))
 	}
 
 	category := model.Category{
@@ -125,7 +140,11 @@ func (s *categoryService) Delete(c *fiber.Ctx) error {
 		return helper.TranslateError(c, helper.ErrForbidden)
 	}
 
-	id := c.Params("id")
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return helper.TranslateError(c, helper.ErrBadRequest)
+	}
+
 	if err := s.categoryRepo.DeleteSoft(c.Context(), businessID, id); err != nil {
 		return helper.TranslateError(c, err)
 	}
