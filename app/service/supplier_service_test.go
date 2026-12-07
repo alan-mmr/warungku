@@ -63,6 +63,21 @@ func (f *fakeSupplierRepo) FindAllByBusiness(_ context.Context, businessID strin
 	return list, nil
 }
 
+func (f *fakeSupplierRepo) SearchByBusiness(ctx context.Context, businessID, _ string) ([]model.Supplier, error) {
+	return f.FindAllByBusiness(ctx, businessID)
+}
+
+func (f *fakeSupplierRepo) GetSummary(ctx context.Context, businessID, id string) (*model.SupplierSummary, error) {
+	s, err := f.FindByID(ctx, businessID, id)
+	if err != nil {
+		return nil, err
+	}
+	return &model.SupplierSummary{
+		Supplier:        *s,
+		RecentPurchases: []model.StockPurchase{},
+	}, nil
+}
+
 func (f *fakeSupplierRepo) Update(_ context.Context, businessID, id string, req model.UpdateSupplierRequest) (*model.Supplier, error) {
 	existing, ok := f.suppliers[id]
 	if !ok || existing.BusinessID != businessID {

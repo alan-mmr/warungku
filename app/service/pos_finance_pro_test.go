@@ -542,6 +542,16 @@ func (f *fakeExpenseRepo) Delete(_ context.Context, businessID, id string) error
 	return nil
 }
 
+func (f *fakeExpenseRepo) GetSummary(_ context.Context, _, startDate, endDate string) (*model.ExpenseSummaryResponse, error) {
+	return &model.ExpenseSummaryResponse{
+		StartDate:   startDate,
+		EndDate:     endDate,
+		TotalCount:  1,
+		TotalAmount: 20000,
+		ByCategory:  []model.ExpenseCategorySummaryItem{{Category: "listrik", TotalAmount: 20000, Count: 1, Percentage: 100}},
+	}, nil
+}
+
 type fakeCustomerRepo struct {
 	customers map[string]*model.Customer
 	counter   int
@@ -597,6 +607,15 @@ func (f *fakeCustomerRepo) Update(_ context.Context, c *model.Customer) error {
 	c.CreatedAt = existing.CreatedAt
 	copied := *c
 	f.customers[c.ID] = &copied
+	return nil
+}
+
+func (f *fakeCustomerRepo) Delete(_ context.Context, businessID, id string) error {
+	existing, ok := f.customers[id]
+	if !ok || existing.BusinessID != businessID {
+		return helper.ErrNotFound
+	}
+	delete(f.customers, id)
 	return nil
 }
 
@@ -696,6 +715,67 @@ func (f *fakeReportRepo) GetPaymentMethodAnalytics(_ context.Context, _, startDa
 		Methods: []model.PaymentMethodAnalyticsItem{
 			{Method: "cash", TotalAmount: 120000, PaymentCount: 3, Percentage: 60},
 			{Method: "qris", TotalAmount: 80000, PaymentCount: 2, Percentage: 40},
+		},
+	}, nil
+}
+
+func (f *fakeReportRepo) GetInventoryValuation(_ context.Context, _ string) (*model.InventoryValuationResponse, error) {
+	return &model.InventoryValuationResponse{
+		TotalProducts:       2,
+		TotalTrackedUnits:   30,
+		TotalInventoryCost:  300000,
+		TotalPotentialSales: 450000,
+		PotentialMargin:     150000,
+		LowStockCount:       1,
+		OutOfStockCount:     0,
+		TotalOpnameLoss:     25000,
+		Items: []model.InventoryValuationItem{
+			{
+				ProductID:      "prod-1",
+				CategoryName:   "Sembako",
+				ProductName:    "=Beras 5kg",
+				SKU:            "BRS-5",
+				Unit:           "sak",
+				Stock:          10,
+				MinStock:       5,
+				CostPrice:      50000,
+				Price:          65000,
+				InventoryValue: 500000,
+				PotentialSales: 650000,
+				IsLowStock:     false,
+			},
+		},
+	}, nil
+}
+
+func (f *fakeReportRepo) GetOwnerDashboard(_ context.Context, _ string) (*model.OwnerDashboardResponse, error) {
+	return &model.OwnerDashboardResponse{
+		Today:              model.DailyReportResponse{Date: "2026-04-20", TotalGrossSales: 100000, TotalTransactions: 2, GrossProfit: 40000, TotalExpenses: 10000, NetProfit: 30000},
+		ThisMonth:          model.MonthlyReportResponse{Month: "2026-04", TotalGrossSales: 500000, TotalTransactions: 10, GrossProfit: 200000, TotalExpenses: 50000, NetProfit: 150000, TotalUnpaidDebt: 60000},
+		OpenDebtsCount:     1,
+		OverdueDebtsCount:  1,
+		OverdueDebtsAmount: 60000,
+		TotalProducts:      10,
+		LowStockCount:      2,
+		OutOfStockCount:    1,
+		InventoryCostValue: 500000,
+		ActiveShiftsCount:  1,
+		TopProducts:        []model.TopProductItem{{ProductID: "prod-1", ProductName: "Beras 5kg", TotalQty: 5, TotalSales: 325000}},
+	}, nil
+}
+
+func (f *fakeReportRepo) GetPurchasesForExport(_ context.Context, _, _, _, _ string) ([]model.StockPurchase, error) {
+	note := "+nota restock"
+	return []model.StockPurchase{
+		{
+			ID:            "pur-001",
+			SupplierName:  "=Supplier A",
+			ProductName:   "Gula 1kg",
+			Qty:           10,
+			PurchasePrice: 14000,
+			TotalPrice:    140000,
+			Note:          &note,
+			CreatedAt:     time.Date(2026, 4, 20, 9, 0, 0, 0, time.UTC),
 		},
 	}, nil
 }

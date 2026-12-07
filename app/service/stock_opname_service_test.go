@@ -55,6 +55,15 @@ func (f *fakeStockOpnameRepo) Create(_ context.Context, businessID string, req m
 	return &copied, nil
 }
 
+func (f *fakeStockOpnameRepo) FindByID(_ context.Context, businessID, id string) (*model.StockOpname, error) {
+	so, ok := f.opnames[id]
+	if !ok || so.BusinessID != businessID {
+		return nil, helper.ErrNotFound
+	}
+	copied := *so
+	return &copied, nil
+}
+
 func (f *fakeStockOpnameRepo) FindAllByBusiness(_ context.Context, businessID string) ([]model.StockOpname, error) {
 	var list []model.StockOpname
 	for _, so := range f.opnames {
@@ -66,11 +75,40 @@ func (f *fakeStockOpnameRepo) FindAllByBusiness(_ context.Context, businessID st
 	return list, nil
 }
 
+func (f *fakeStockOpnameRepo) FindFiltered(ctx context.Context, businessID, productID, reason string) ([]model.StockOpname, error) {
+	all, err := f.FindAllByBusiness(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	var filtered []model.StockOpname
+	for _, so := range all {
+		if productID != "" && so.ProductID != productID {
+			continue
+		}
+		if reason != "" && so.Reason != reason {
+			continue
+		}
+		filtered = append(filtered, so)
+	}
+	return filtered, nil
+}
+
+func (f *fakeStockOpnameRepo) GetSummary(_ context.Context, _ string) (*model.StockOpnameSummary, error) {
+	return &model.StockOpnameSummary{
+		TotalOpnames: len(f.opnames),
+		ByReason:     []model.OpnameReasonBreakdown{},
+	}, nil
+}
+
 type fakeStockRepoForOpname struct {
 	lastAdjust *model.StockAdjustRequest
 }
 
 func (f *fakeStockRepoForOpname) StockIn(_ context.Context, _ string, _ model.StockInRequest, _ string) error {
+	return nil
+}
+
+func (f *fakeStockRepoForOpname) StockOut(_ context.Context, _ string, _ model.StockOutRequest, _ string) error {
 	return nil
 }
 
@@ -81,6 +119,10 @@ func (f *fakeStockRepoForOpname) StockAdjust(_ context.Context, _ string, req mo
 }
 
 func (f *fakeStockRepoForOpname) GetMovements(_ context.Context, _, _ string) ([]model.StockMovement, error) {
+	return nil, nil
+}
+
+func (f *fakeStockRepoForOpname) GetMovementsFiltered(_ context.Context, _ string, _ model.StockMovementFilter) ([]model.StockMovement, error) {
 	return nil, nil
 }
 
