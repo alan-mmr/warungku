@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"warungku/app/model"
 	"warungku/helper"
@@ -16,6 +17,7 @@ type CustomerRepository interface {
 	FindAll(ctx context.Context, businessID, search string) ([]model.Customer, error)
 	FindByID(ctx context.Context, businessID, id string) (*model.Customer, error)
 	Update(ctx context.Context, c *model.Customer) error
+	Delete(ctx context.Context, businessID, id string) error
 	GetSummary(ctx context.Context, businessID, id string) (*model.CustomerSummary, error)
 }
 
@@ -119,6 +121,33 @@ func (r *customerRepository) Update(ctx context.Context, c *model.Customer) erro
 			return helper.ErrNotFound
 		}
 		return err
+	}
+	return nil
+}
+
+func (r *customerRepository) Delete(ctx context.Context, businessID, id string) error {
+	if r.pool == nil {
+		return helper.ErrInternalServer
+	}
+
+	var hasOpenDebt bool
+	if err := r.pool.QueryRow(
+		ctx,
+		"SELECT EXISTS(SELECT 1 FROM debts WHERE business_id = $1 AND customer_id = $2 AND status = 'open')",
+		businessID, id,
+	).Scan(&hasOpenDebt); err != nil {
+		return err
+	}
+	if hasOpenDebt {
+		return fmt.Errorf("%w: pelanggan tidak dapat dihapus karena masih memiliki piutang aktif", helper.ErrBadRequest)
+	}
+
+	tag, err := r.pool.Exec(ctx, "DELETE FROM customers WHERE business_id = $1 AND id = $2", businessID, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return helper.ErrNotFound
 	}
 	return nil
 }

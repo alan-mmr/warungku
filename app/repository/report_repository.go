@@ -22,9 +22,12 @@ type ReportRepository interface {
 	GetDebtAgingReport(ctx context.Context, businessID string) (*model.DebtAgingReportResponse, error)
 	GetCashierPerformance(ctx context.Context, businessID, startDate, endDate string) (*model.CashierPerformanceResponse, error)
 	GetPaymentMethodAnalytics(ctx context.Context, businessID, startDate, endDate string) (*model.PaymentMethodAnalyticsResponse, error)
+	GetInventoryValuation(ctx context.Context, businessID string) (*model.InventoryValuationResponse, error)
+	GetOwnerDashboard(ctx context.Context, businessID string) (*model.OwnerDashboardResponse, error)
 	GetFinancialExportData(ctx context.Context, businessID, startDate, endDate string) (*model.FinancialExportData, error)
 	GetDebtsForExport(ctx context.Context, businessID string, filter model.DebtFilter) ([]model.Debt, error)
 	GetExpensesForExport(ctx context.Context, businessID, startDate, endDate, category string) ([]model.Expense, error)
+	GetPurchasesForExport(ctx context.Context, businessID, startDate, endDate, supplierID string) ([]model.StockPurchase, error)
 }
 
 type reportRepository struct {
@@ -1016,4 +1019,207 @@ func (r *reportRepository) GetPaymentMethodAnalytics(ctx context.Context, busine
 		TotalAmount: totalAmount,
 		Methods:     methods,
 	}, nil
+}
+
+func (r *reportRepository) GetInventoryValuation(ctx context.Context, businessID string) (*model.InventoryValuationResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT
+			p.id,
+			COALESCE(c.name, ''),
+			p.name,
+			COALESCE(p.sku, ''),
+			p.unit,
+			p.stock,
+			p.min_stock,
+			p.cost_price,
+			p.price,
+			p.track_stock
+		FROM products p
+		LEFT JOIN categories c ON p.category_id = c.id
+		WHERE p.business_id = $1 AND p.is_active = true
+		ORDER BY (p.stock * p.cost_price) DESC, p.name ASC
+	`
+	rows, err := r.pool.Query(ctx, query, businessID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	resp := &model.InventoryValuationResponse{
+		Items: []model.InventoryValuationItem{},
+	}
+
+	for rows.Next() {
+		var item model.InventoryValuationItem
+		var trackStock bool
+		if err := rows.Scan(
+			&item.ProductID,
+			&item.CategoryName,
+			&item.ProductName,
+			&item.SKU,
+			&item.Unit,
+			&item.Stock,
+			&item.MinStock,
+			&item.CostPrice,
+			&item.Price,
+			&trackStock,
+		); err != nil {
+			return nil, err
+		}
+
+		resp.TotalProducts++
+		if trackStock {
+			item.InventoryValue = roundMoney(item.Stock * item.CostPrice)
+			item.PotentialSales = roundMoney(item.Stock * item.Price)
+			item.IsLowStock = item.Stock <= item.MinStock
+			resp.TotalTrackedUnits = roundMoney(resp.TotalTrackedUnits + item.Stock)
+			resp.TotalInventoryCost = roundMoney(resp.TotalInventoryCost + item.InventoryValue)
+			resp.TotalPotentialSales = roundMoney(resp.TotalPotentialSales + item.PotentialSales)
+			if item.IsLowStock {
+				resp.LowStockCount++
+			}
+			if item.Stock <= 0 {
+				resp.OutOfStockCount++
+			}
+		}
+		resp.Items = append(resp.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	resp.PotentialMargin = roundMoney(resp.TotalPotentialSales - resp.TotalInventoryCost)
+
+	lossQuery := `
+		SELECT COALESCE(SUM(CASE WHEN so.difference < 0 THEN ABS(so.difference) * COALESCE(p.cost_price, 0) ELSE 0 END), 0)
+		FROM stock_opnames so
+		LEFT JOIN products p ON so.product_id = p.id
+		WHERE so.business_id = $1
+	`
+	if err := r.pool.QueryRow(ctx, lossQuery, businessID).Scan(&resp.TotalOpnameLoss); err != nil {
+		return nil, err
+	}
+	resp.TotalOpnameLoss = roundMoney(resp.TotalOpnameLoss)
+
+	return resp, nil
+}
+
+func (r *reportRepository) GetOwnerDashboard(ctx context.Context, businessID string) (*model.OwnerDashboardResponse, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	now := time.Now()
+	today, err := r.GetDailyReport(ctx, businessID, now.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	thisMonth, err := r.GetMonthlyReport(ctx, businessID, now.Format("2006-01"))
+	if err != nil {
+		return nil, err
+	}
+	topProducts, err := r.GetTopProducts(ctx, businessID, 5)
+	if err != nil {
+		return nil, err
+	}
+
+	dash := &model.OwnerDashboardResponse{
+		Today:       *today,
+		ThisMonth:   *thisMonth,
+		TopProducts: topProducts,
+	}
+
+	debtQuery := `
+		SELECT
+			COUNT(id),
+			COUNT(id) FILTER (WHERE due_date IS NOT NULL AND due_date < CURRENT_DATE),
+			COALESCE(SUM(CASE WHEN due_date IS NOT NULL AND due_date < CURRENT_DATE THEN remaining ELSE 0 END), 0)
+		FROM debts
+		WHERE business_id = $1 AND status = 'open'
+	`
+	if err := r.pool.QueryRow(ctx, debtQuery, businessID).Scan(
+		&dash.OpenDebtsCount,
+		&dash.OverdueDebtsCount,
+		&dash.OverdueDebtsAmount,
+	); err != nil {
+		return nil, err
+	}
+
+	invQuery := `
+		SELECT
+			COUNT(id),
+			COUNT(id) FILTER (WHERE track_stock = true AND stock <= min_stock),
+			COUNT(id) FILTER (WHERE track_stock = true AND stock <= 0),
+			COALESCE(SUM(CASE WHEN track_stock = true THEN stock * cost_price ELSE 0 END), 0)
+		FROM products
+		WHERE business_id = $1 AND is_active = true
+	`
+	if err := r.pool.QueryRow(ctx, invQuery, businessID).Scan(
+		&dash.TotalProducts,
+		&dash.LowStockCount,
+		&dash.OutOfStockCount,
+		&dash.InventoryCostValue,
+	); err != nil {
+		return nil, err
+	}
+	dash.InventoryCostValue = roundMoney(dash.InventoryCostValue)
+
+	shiftQuery := `SELECT COUNT(id) FROM cashier_shifts WHERE business_id = $1 AND status = 'open'`
+	if err := r.pool.QueryRow(ctx, shiftQuery, businessID).Scan(&dash.ActiveShiftsCount); err != nil {
+		return nil, err
+	}
+
+	return dash, nil
+}
+
+func (r *reportRepository) GetPurchasesForExport(ctx context.Context, businessID, startDate, endDate, supplierID string) ([]model.StockPurchase, error) {
+	if r.pool == nil {
+		return nil, helper.ErrInternalServer
+	}
+
+	query := `
+		SELECT sp.id, sp.business_id, sp.supplier_id, s.name, sp.product_id, p.name,
+		       sp.qty, sp.purchase_price, sp.total_price, sp.note, sp.created_by, sp.created_at
+		FROM stock_purchases sp
+		JOIN suppliers s ON sp.supplier_id = s.id
+		JOIN products p ON sp.product_id = p.id
+		WHERE sp.business_id = $1
+		  AND DATE(sp.created_at) >= $2::date
+		  AND DATE(sp.created_at) <= $3::date
+	`
+	args := []any{businessID, startDate, endDate}
+	if supplierID != "" {
+		query += " AND sp.supplier_id = $4"
+		args = append(args, supplierID)
+	}
+	query += " ORDER BY sp.created_at ASC"
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.StockPurchase
+	for rows.Next() {
+		var sp model.StockPurchase
+		if err := rows.Scan(
+			&sp.ID, &sp.BusinessID, &sp.SupplierID, &sp.SupplierName, &sp.ProductID, &sp.ProductName,
+			&sp.Qty, &sp.PurchasePrice, &sp.TotalPrice, &sp.Note, &sp.CreatedBy, &sp.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		list = append(list, sp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []model.StockPurchase{}
+	}
+	return list, nil
 }
