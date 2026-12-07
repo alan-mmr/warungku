@@ -59,3 +59,18 @@ type DebtSummary struct {
 	TotalUpcomingDueAmount float64 `json:"total_upcoming_due_amount"`
 	UpcomingDueDebts       []Debt  `json:"upcoming_due_debts"`
 }
+
+type DebtReminder struct {
+	DebtID        string  `json:"debt_id"`
+	InvoiceNo     string  `json:"invoice_no"`
+	BusinessName  string  `json:"business_name"`
+	CustomerName  string  `json:"customer_name"`
+	CustomerPhone string  `json:"customer_phone,omitempty"`
+	Remaining     float64 `json:"remaining"`
+	DueDate       *string `json:"due_date,omitempty"`
+	IsOverdue     bool    `json:"is_overdue"`
+	DaysOverdue   int     `json:"days_overdue"`
+	Status        string  `json:"status"`
+	Message       string  `json:"message"`
+	WhatsAppURL   string  `json:"whatsapp_url,omitempty"`
+}

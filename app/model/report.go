@@ -108,3 +108,56 @@ type DynamicFinancialReportResponse struct {
 	ExpensesByCategory []ExpenseCategoryBreakdown `json:"expenses_by_category"`
 	DailyTrend         []DailyTrendItem           `json:"daily_trend"`
 }
+
+type DebtAgingBucket struct {
+	Count  int     `json:"count"`
+	Amount float64 `json:"amount"`
+}
+
+type TopDebtorItem struct {
+	CustomerID    string  `json:"customer_id"`
+	CustomerName  string  `json:"customer_name"`
+	CustomerPhone string  `json:"customer_phone,omitempty"`
+	OpenCount     int     `json:"open_count"`
+	TotalDebt     float64 `json:"total_debt"`
+	OverdueDebt   float64 `json:"overdue_debt"`
+}
+
+type DebtAgingReportResponse struct {
+	TotalOpenCount    int             `json:"total_open_count"`
+	TotalOpenAmount   float64         `json:"total_open_amount"`
+	Current           DebtAgingBucket `json:"current"`
+	Overdue1To7Days   DebtAgingBucket `json:"overdue_1_7_days"`
+	Overdue8To30Days  DebtAgingBucket `json:"overdue_8_30_days"`
+	OverdueOver30Days DebtAgingBucket `json:"overdue_over_30_days"`
+	TopDebtors        []TopDebtorItem `json:"top_debtors"`
+}
+
+type CashierPerformanceItem struct {
+	CashierID         string  `json:"cashier_id"`
+	CashierName       string  `json:"cashier_name"`
+	TotalTransactions int     `json:"total_transactions"`
+	VoidTransactions  int     `json:"void_transactions"`
+	TotalSales        float64 `json:"total_sales"`
+	AverageBasketSize float64 `json:"average_basket_size"`
+}
+
+type CashierPerformanceResponse struct {
+	StartDate string                   `json:"start_date"`
+	EndDate   string                   `json:"end_date"`
+	Cashiers  []CashierPerformanceItem `json:"cashiers"`
+}
+
+type PaymentMethodAnalyticsItem struct {
+	Method       string  `json:"method"`
+	TotalAmount  float64 `json:"total_amount"`
+	PaymentCount int     `json:"payment_count"`
+	Percentage   float64 `json:"percentage"`
+}
+
+type PaymentMethodAnalyticsResponse struct {
+	StartDate   string                       `json:"start_date"`
+	EndDate     string                       `json:"end_date"`
+	TotalAmount float64                      `json:"total_amount"`
+	Methods     []PaymentMethodAnalyticsItem `json:"methods"`
+}
