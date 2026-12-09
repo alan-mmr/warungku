@@ -185,10 +185,10 @@ func (r *transactionRepository) CreateTransactionAtomic(ctx context.Context, t *
 	for _, mv := range stockMovements {
 		mvQuery := `
 			INSERT INTO stock_movements (business_id, product_id, type, qty, note, ref_type, ref_id, created_by, created_at)
-			VALUES ($1, $2, 'sale', -$3, $4, 'transaction', $5, $6, NOW())
+			VALUES ($1, $2, 'sale', $3, $4, 'transaction', $5, $6, NOW())
 		`
 		note := fmt.Sprintf("Penjualan nota %s", t.InvoiceNo)
-		_, err = tx.Exec(ctx, mvQuery, t.BusinessID, mv.productID, mv.qty, note, t.ID, t.CashierID)
+		_, err = tx.Exec(ctx, mvQuery, t.BusinessID, mv.productID, -mv.qty, note, t.ID, t.CashierID)
 		if err != nil {
 			return err
 		}

@@ -125,9 +125,9 @@ func (r *stockRepository) StockOut(ctx context.Context, businessID string, req m
 	}
 	mvQuery := `
 		INSERT INTO stock_movements (business_id, product_id, type, qty, note, ref_type, created_by, created_at)
-		VALUES ($1, $2, 'out', -$3, $4, 'manual_out', $5, NOW())
+		VALUES ($1, $2, 'out', $3, $4, 'manual_out', $5, NOW())
 	`
-	if _, err := tx.Exec(ctx, mvQuery, businessID, req.ProductID, req.Qty, note, nullableUUIDParam(createdBy)); err != nil {
+	if _, err := tx.Exec(ctx, mvQuery, businessID, req.ProductID, -req.Qty, note, nullableUUIDParam(createdBy)); err != nil {
 		return err
 	}
 
